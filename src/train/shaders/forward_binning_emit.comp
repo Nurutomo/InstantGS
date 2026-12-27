@@ -1,0 +1,57 @@
+#version 450
+// Stable binary radix sort of emitted IDs. IDs already encode far-to-near depth order.
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Tiles { uint words[]; };
+layout(std430,binding=1) buffer Scratch { uint temp[]; };
+layout(push_constant) uniform Info { uint count, cols, rows, width, height, emit; } info;
+shared uint scan[128];
+void main() {
+    uint tile = gl_WorkGroupID.y * info.cols + gl_WorkGroupID.x;
+    uint n = words[3u*tile+1u];
+    if (n < 2u) return;
+    uint base = words[3u*tile];
+    uint offset = 3u*info.cols*info.rows + base;
+    uint lane = gl_LocalInvocationIndex;
+    uint bits = uint(findMSB(info.count-1u)+1);
+    for (uint bit=0u; bit<bits; ++bit) {
+        bool even = (bit & 1u) == 0u;
+        uint zeros = 0u;
+        for (uint i=lane; i<n; i+=128u) {
+            uint id = even ? words[offset+i] : temp[base+i];
+            zeros += 1u - ((id >> bit) & 1u);
+        }
+        scan[lane] = zeros;
+        barrier();
+        for (uint d=64u; d>0u; d>>=1u) {
+            if (lane < d) scan[lane] += scan[lane+d];
+            barrier();
+        }
+        uint total = scan[0], before = 0u;
+        barrier();
+        for (uint chunk=0u; chunk<n; chunk+=128u) {
+            uint i = chunk + lane;
+            uint id = i<n ? (even ? words[offset+i] : temp[base+i]) : 0u;
+            uint zero = uint(i<n && ((id >> bit) & 1u)==0u);
+            scan[lane] = zero;
+            barrier();
+            for (uint d=1u; d<128u; d*=2u) {
+                uint add = lane>=d ? scan[lane-d] : 0u;
+                barrier();
+                scan[lane] += add;
+                barrier();
+            }
+            uint rank = before + scan[lane] - zero;
+            uint dst = zero!=0u ? rank : total + i - rank;
+            if (i<n) {
+                if (even) temp[base+dst] = id;
+                else words[offset+dst] = id;
+            }
+            before += scan[127];
+            barrier();
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+    if ((bits & 1u)!=0u)
+        for (uint i=lane; i<n; i+=128u) words[offset+i] = temp[base+i];
+}

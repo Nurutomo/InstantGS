@@ -1,138 +1,89 @@
-<h1 align="center">InstantGS</h1>
+# InstantGS
 
-<p align="center"><strong>Redesigning 3D Gaussian Splatting for Subsecond Training</strong></p>
+InstantGS is an experimental C++17/Vulkan compute implementation of a Gaussian-splat trainer with a native CLI, a CPU PLY reference renderer, and a local browser WebGL2 viewer. Its PLY and COLMAP support is useful now, but the trainer is **not a validated faithful port** of the original training pipeline. Kernel arithmetic, random streams, camera batches, training metrics, structure decisions, checkpoint continuation, and GPU performance still need independent reference comparisons.
 
-<p align="center">
-  <a href="https://jonggul2.github.io/">Jongyoon Kim</a> · <a href="https://sites.google.com/view/jungdam">Jungdam Won</a><br>
-  Seoul National University
-</p>
+The upstream Python/CUDA sources were moved out of the active source tree into `build/legacy.G8Vp9X/` and remain recoverable in Git history at `e2a14b9`. The CMake build does not use them. The temporary directory preserves a local copy; it is not a stable release path.
 
-<p align="center">
-  <a href="https://jonggul2.github.io/instantgs/"><img src="https://img.shields.io/badge/Project-Page-blue" alt="Project page"></a>
-  <a href="https://arxiv.org/abs/2612.29510"><img src="https://img.shields.io/badge/arXiv-2612.29510-b31b1b" alt="arXiv: 2612.29510"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="License: Apache 2.0"></a>
-</p>
+## Requirements
 
-<p align="center"><strong>InstantGS trains a scene in under 1 second.</strong></p>
+- CMake 3.16+
+- GCC, Clang, or MSVC with C++17 support
+- PNG and JPEG development libraries
+- Node.js 18+ for the web viewer's local server/parser tests
+- Vulkan headers/loader, a working Vulkan compute device, and `glslangValidator` (or `glslang`) for native training
+- A Vulkan-capable browser for the WebGL2 viewer
 
-<p align="center">
-  <img src="assets/teaser.avif" width="100%" alt="Twelve scenes training in real time on one RTX 5090, with the training-time bar">
-</p>
+Configure Vulkan explicitly for trainer/release builds:
 
-<p align="center"><sub>12 scenes from Mip-NeRF360, Tanks&amp;Temples, and Deep Blending, trained on one RTX 5090.</sub></p>
-
-This repository contains the official implementation of InstantGS, which redesigns both the 3DGS training
-algorithm and its GPU execution.
-
-## Installation
-
-Requires Linux, an NVIDIA GPU of compute capability 8.0 (Ampere) or newer and driver 575 or newer. The conda
-environment brings CUDA 12.9, PyTorch 2.8 and the compiler, so no system CUDA toolkit is needed; creating it
-compiles the CUDA extensions and the viewer for your GPU.
-
-```bash
-git clone https://github.com/jonggul2/InstantGS.git
-cd InstantGS
-conda env create --file environment.yml
-conda activate instantgs
+```sh
+cmake -S . -B build -DINSTANTGS_REQUIRE_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+(cd build && ctest --output-on-failure)
+node web/test_parser.mjs
 ```
 
-## Datasets
+For portable CPU renderer/core tests only, configure with `-DINSTANTGS_BUILD_VULKAN=OFF`. The build embeds compiled SPIR-V in the executable. Training never silently falls back to CPU. Local tests here used Mesa lavapipe, which does not establish physical-GPU correctness or performance.
 
-Download the three benchmark archives and unzip them into `data/`:
+## CI build artifacts
 
-```bash
-mkdir -p data/mipnerf360
-wget https://storage.googleapis.com/gresearch/refraw360/360_v2.zip
-wget https://storage.googleapis.com/gresearch/refraw360/360_extra_scenes.zip
-wget https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip
-unzip 360_v2.zip -d data/mipnerf360
-unzip 360_extra_scenes.zip -d data/mipnerf360
-unzip tandt_db.zip -d data
+`.github/workflows/build-artifacts.yml` declares native Linux, macOS and Windows jobs for x86-64 and ARM64. Unix outputs use a tar archive to retain executable permissions; Windows packages include the Vulkan loader DLL. The workflow requires Vulkan support. Hosted platform jobs and their artifacts have **not** been verified in this environment; they are not installers.
+
+## Training
+
+```sh
+./build/instantgs train DATASET_ROOT --images images --iterations 1000 \
+  --model-path output/scene --eval
 ```
 
-This gives the 13 scenes of the paper:
+The dataset root contains `sparse/0/{cameras.bin,images.bin,points3D.bin}` plus the chosen image directory. Images may match the COLMAP dimensions or be a compatible 2×/4×/8× pyramid level; images wider than 1600 pixels are capped, without resizing COLMAP camera metadata. `--init-ply FILE` starts from trainable PLY weights. `--resume ITERATION` requires both `point_cloud.ply` and `optimizer_state.bin` from the named checkpoint. Resuming requires the same dataset/schedule/seed for reproducible draws. `--metrics-only` runs evaluation without writing a checkpoint. `--white-background` changes the training/evaluation background.
 
-```
-data/
-├── mipnerf360/   bicycle bonsai counter flowers garden kitchen room stump treehill
-├── tandt/        train truck
-└── db/           drjohnson playroom
-```
+Optimizer sidecar v6 stores Adam moments, global and per-Gaussian ages, visibility, density/structure state, and segmented EMA residuals. Readers accept sidecars v3–v6. A PLY without its sidecar is weights-only and cannot resume optimizer state.
 
-## Training and Evaluation
+`--eval` reports PSNR/SSIM. Optional LPIPS uses a local native `IGLPIPS1` file: 58,864,648 bytes containing little-endian float32 VGG16 feature convolution weights/biases (OIHW, 13 layers) followed by LPIPS-v0.1 linear channel vectors (64, 128, 256, 512, 512). There are no bundled/downloaded pretrained weights and no real-weight LPIPS parity result.
 
-### All scenes
+### Native benchmark driver
 
-```bash
-python full_eval.py                    # InstantGS
-python full_eval.py --preset quality   # InstantGS (Quality)
-python full_eval.py --metrics_only --output_path output/metrics  # scores only, no models or renders
+```sh
+./build/instantgs full-eval --scene truck --output-path eval
+./build/instantgs full-eval --preset quality --scene bicycle --metrics-only
+./build/instantgs full-eval --scene truck --output-path eval --skip-training
 ```
 
-Per-scene results are saved to `eval/<scene>/results.json` (`eval_quality/<scene>/results.json` for Quality).
+The default preset uses 1000 iterations; `quality` uses 1600. The 13 scene names are divided among `--mipnerf360`, `--tanksandtemples`, and `--deepblending` roots, defaulting to `data/mipnerf360`, `data/tandt`, and `data/db`. Each model is stored under the output root, defaulting to `eval` or `eval_quality`. The driver supports scene/root selection, presets, output, iteration override, skip-training/evaluation/metrics, metrics-only, and LPIPS weights. It does **not** implement the remaining upstream training-option surface or aggregate multiple prior runs into a combined report. `--skip-training` loads the selected preset/iteration PLY only. Test image exports use `test/ours_N/{renders,gt}/NNNNN.png`.
 
-### Single scene
+Scheduled structure statistics require at least 8×8 pixels and each sampled resolution must produce supported 9- or 11-tap response filters. A dataset may be valid for a short run yet fail when a schedule requests unsupported structure statistics.
 
-```bash
-python train.py -s data/mipnerf360/bicycle -m output/bicycle --eval -i images_4 --compact_box_mult 0.25 --lambda_dssim 0.65
-python render.py -m output/bicycle
+### Local real-scene smoke
+
+A two-iteration run of the local Mip-NeRF 360 Stump scene (`images_8`, 125 cameras, 32,049 initial Gaussians) completed on lavapipe and wrote an iteration-2 checkpoint. A separate 100-iteration attempt was stopped after remaining CPU-bound for minutes without output. This is a basic real-scene smoke, not a benchmark result. The original 1000/1600-step preset completion above was verified only on a tiny synthetic scene.
+
+No independent CUDA-golden comparison has verified projection/compositing, the full 11-component backward gradient, Adam moments/rounding, losses, structure/probe decisions, or training quality. The retained bucket queue and optimizer-prune scorer are Vulkan implementations with passing local tests, not proof of parity. The native training loop still has CPU-side orchestration/loss/structure/gather work. No physical Vulkan GPU or Khronos validation layers were available.
+
+## Rendering
+
+```sh
+./build/instantgs render model.ply render.png --width 1600 --height 900 --fov 55
 ```
 
-The benchmark settings per dataset:
+This is a fitted-camera CPU reference renderer, not the training renderer. Native binary little-endian Gaussian PLY read/write preserves raw DC, opacity, log-scale, quaternion, packed SH-rest and exponent data. ASCII PLY is unsupported.
 
-| Scenes | Flags |
-|---|---|
-| Mip-NeRF360 outdoor: bicycle, flowers, garden, stump, treehill | `-i images_4 --compact_box_mult 0.25 --lambda_dssim 0.65` |
-| Mip-NeRF360 indoor: room, counter, kitchen, bonsai | `-i images_2 --compact_box_mult 0.25 --lambda_dssim 0.65` |
-| Tanks&Temples: truck, train | `--compact_box_mult 0.7 --lambda_dssim 1` |
-| Deep Blending: drjohnson, playroom | `--compact_box_mult 0.25 --lambda_dssim 0.65` |
+## Browser viewer
 
-## Viewer
-
-An interactive Vulkan viewer for exploring trained scenes in real time.
-
-```bash
-instantgs-viewer -m output/bicycle
+```sh
+node web/serve.mjs
 ```
 
-Move with `W` `A` `S` `D` `Q` `E` and look around with the right mouse button. See `Controls` in the viewer for the rest.
+Open `http://127.0.0.1:8137/` and select a PLY. Loading stays in the browser; it does not upload the file. Drag to orbit, Shift/right-drag to pan, and scroll to zoom. Rendering uses WebGL2; higher-order SH display is limited. Parser and syntax tests pass; a headless Chrome/WebGL2 checkpoint-load test was not run.
 
-<p align="center">
-  <img src="assets/viewer.webp" width="100%" alt="The viewer showing the bicycle scene">
-</p>
+## Source layout
 
-## Results
+- `src/setup/`: binary COLMAP loading, camera metadata, point cloud, split and image loading.
+- `src/train/`: schedules, losses, Vulkan rendering/backward, Adam, EMA, densification, checkpointing and evaluation.
+- `src/render/`: PLY/image I/O, CPU reference rendering and CLI.
+- `tests/`: core, schedule, loss, optimizer, densification, Vulkan and trainer tests.
+- `web/`: local WebGL2 viewer/server/parser tests.
+- `assets/`: project assets.
 
-Averages per benchmark on one RTX 5090. Time is the training time and N is the number of Gaussians.
+## Citation and license
 
-| Method | Dataset | Time (s) | PSNR | SSIM | LPIPS | FPS | N |
-|---|---|---|---|---|---|---|---|
-| InstantGS | Mip-NeRF360 | 0.60 | 27.32 | 0.822 | 0.217 | 6765 | 1.5M |
-| | Tanks&Temples | 0.53 | 23.58 | 0.857 | 0.172 | 6810 | 0.8M |
-| | Deep Blending | 0.31 | 30.22 | 0.910 | 0.252 | 11214 | 0.8M |
-| InstantGS (Quality) | Mip-NeRF360 | 2.41 | 28.17 | 0.834 | 0.195 | 3683 | 3.3M |
-| | Tanks&Temples | 1.91 | 24.66 | 0.874 | 0.146 | 3671 | 1.8M |
-| | Deep Blending | 1.07 | 30.45 | 0.914 | 0.233 | 7567 | 1.6M |
-
-## Citation
-
-```bibtex
-@misc{kim2026instantgs,
-  title  = {{InstantGS}: Redesigning {3D} Gaussian Splatting for Subsecond Training},
-  author = {Kim, Jongyoon and Won, Jungdam},
-  year   = {2026},
-  eprint = {2612.29510},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.CV},
-  url = {https://arxiv.org/abs/2612.29510}
-}
-```
-
-## Acknowledgements
-
-We thank the authors of [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting) and [SAD-GS](https://github.com/LinjieLyu/SADGS) for their great work.
-
-## License
-
-Code is licensed under [Apache-2.0](LICENSE).
+See [CITATION.cff](CITATION.cff). Code is licensed under [Apache-2.0](LICENSE).

@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 128) in;
+struct PruneInput {
+    float opacity_logit, second_moment, age;
+    uint excluded;
+};
+layout(std430, binding = 0) readonly buffer Inputs { PruneInput inputs[]; };
+layout(std430, binding = 1) writeonly buffer Scores { float scores[]; };
+layout(push_constant) uniform Push { uint count; float beta2, minimum; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    PruneInput row = inputs[i];
+    scores[i] = uintBitsToFloat(0x7f800000u);
+    if (row.excluded != 0u) return;
+    float opacity = 1.0 / (1.0 + exp(-row.opacity_logit));
+    float correction = 1.0 - pow(pc.beta2, row.age);
+    float moment = correction > 0.0 ? row.second_moment / correction : row.second_moment;
+    if (opacity >= pc.minimum && moment > 0.0) {
+        float remaining = 1.0 - opacity;
+        scores[i] = moment / max(remaining * remaining, 1e-6);
+    }
+}

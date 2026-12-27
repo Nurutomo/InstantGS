@@ -1,0 +1,125 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GaussianInput {
+    vec4 position_opacity;
+    vec4 dc_scale_x;
+    vec4 scale_yz;
+    vec4 rotation_wxyz;
+    vec4 color_override;
+};
+
+struct GaussianProjection {
+    vec4 mean_conic_a_b;
+    vec4 conic_c_depth_radius_opacity;
+    vec4 color_visible;
+    vec4 opacity_factor;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Inputs {
+    GaussianInput gaussians[];
+} input_data;
+
+layout(std430, set = 0, binding = 1) writeonly buffer Outputs {
+    GaussianProjection projected[];
+} output_data;
+
+layout(push_constant) uniform Camera {
+    mat4 world_to_view;
+    vec4 intrinsics; // focal_x, focal_y, half_width, half_height
+    vec4 viewport; // width, height, tan_fovx, tan_fovy
+    uint gaussian_count;
+} camera;
+
+const float kNearPlane = 0.2;
+const float kFrustumGuard = 1.3;
+const float kLowPassVariance = 0.1;
+const float kShC0 = 0.28209479177387814;
+
+void invalid(uint i) {
+    output_data.projected[i].mean_conic_a_b = vec4(0.0);
+    output_data.projected[i].conic_c_depth_radius_opacity = vec4(0.0);
+    output_data.projected[i].color_visible = vec4(0.0);
+    output_data.projected[i].opacity_factor = vec4(0.0);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= camera.gaussian_count) return;
+
+    GaussianInput g = input_data.gaussians[i];
+    vec3 mean = g.position_opacity.xyz;
+    float opacity = clamp(1.0 / (1.0 + exp(-g.position_opacity.w)), 0.0, 1.0);
+    vec3 scale = exp(vec3(g.dc_scale_x.w, g.scale_yz.x, g.scale_yz.y));
+    vec4 qraw = g.rotation_wxyz;
+    float qnorm = length(qraw);
+    if (!(qnorm > 1.0e-12) || isnan(qnorm) || isinf(qnorm)) {
+        invalid(i);
+        return;
+    }
+    vec4 q = qraw / qnorm; // scalar-first: w, x, y, z
+    float qw = q.x, qx = q.y, qy = q.z, qz = q.w;
+    mat3 rotation = mat3(
+        1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz), 2.0 * (qx * qz - qw * qy),
+        2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx),
+        2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy));
+
+    vec3 view = (camera.world_to_view * vec4(mean, 1.0)).xyz;
+    float z = view.z;
+    if (!(z > kNearPlane) || isnan(z) || isinf(z)) {
+        invalid(i);
+        return;
+    }
+    float tan_x = camera.viewport.z;
+    float tan_y = camera.viewport.w;
+    if (abs(view.x / z) > kFrustumGuard * tan_x || abs(view.y / z) > kFrustumGuard * tan_y ||
+        !(opacity > 1.0 / 255.0)) {
+        invalid(i);
+        return;
+    }
+
+    float focal_x = camera.intrinsics.x;
+    float focal_y = camera.intrinsics.y;
+    float ratio_x = clamp(view.x / z, -kFrustumGuard * tan_x, kFrustumGuard * tan_x);
+    float ratio_y = clamp(view.y / z, -kFrustumGuard * tan_y, kFrustumGuard * tan_y);
+    vec2 center = vec2(camera.intrinsics.z + focal_x * view.x / z,
+                       camera.intrinsics.w + focal_y * view.y / z);
+
+    vec3 right = normalize(vec3(camera.world_to_view[0][0], camera.world_to_view[1][0], camera.world_to_view[2][0]));
+    vec3 down = normalize(vec3(camera.world_to_view[0][1], camera.world_to_view[1][1], camera.world_to_view[2][1]));
+    vec3 forward = normalize(vec3(camera.world_to_view[0][2], camera.world_to_view[1][2], camera.world_to_view[2][2]));
+    vec3 t0 = right * (focal_x / z) - forward * (focal_x * ratio_x / z);
+    vec3 t1 = down * (focal_y / z) - forward * (focal_y * ratio_y / z);
+    vec3 u0 = transpose(rotation) * (scale * t0);
+    vec3 u1 = transpose(rotation) * (scale * t1);
+    float unfiltered_c00 = dot(u0, u0);
+    float unfiltered_c01 = dot(u0, u1);
+    float unfiltered_c11 = dot(u1, u1);
+    float unfiltered_det = max(1.0e-6, unfiltered_c00 * unfiltered_c11 -
+                                        unfiltered_c01 * unfiltered_c01);
+    float c00 = unfiltered_c00 + kLowPassVariance;
+    float c01 = unfiltered_c01;
+    float c11 = unfiltered_c11 + kLowPassVariance;
+    float det = c00 * c11 - c01 * c01;
+    if (!(det > 1.0e-8) || isnan(det) || isinf(det)) {
+        invalid(i);
+        return;
+    }
+    float conic_a = c11 / det;
+    float conic_b = -c01 / det;
+    float conic_c = c00 / det;
+    float largest_eigenvalue = 0.5 * (c00 + c11 + sqrt(max((c00 - c11) * (c00 - c11) +
+                                                            4.0 * c01 * c01, 0.0)));
+    float radius = 3.0 * sqrt(max(largest_eigenvalue, 0.0));
+    float opacity_factor = sqrt(unfiltered_det / det);
+    float projected_opacity = min(opacity * opacity_factor, 255.0 / 256.0);
+    vec3 color = g.color_override.w > 0.5
+        ? g.color_override.xyz
+        : max(vec3(0.5) + kShC0 * g.dc_scale_x.xyz, vec3(0.0));
+
+    output_data.projected[i].mean_conic_a_b = vec4(center, conic_a, conic_b);
+    output_data.projected[i].conic_c_depth_radius_opacity = vec4(conic_c, z, radius, projected_opacity);
+    output_data.projected[i].color_visible = vec4(color, 1.0);
+    output_data.projected[i].opacity_factor = vec4(opacity_factor, opacity, 0.0, 0.0);
+}

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111310">
+  <title>Splatfield viewer</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="viewer" aria-label="Gaussian splat viewer">
+    <canvas id="scene" aria-label="Interactive Gaussian splat scene"></canvas>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><strong>Splatfield</strong><small>Gaussian viewer</small></div></div>
+      <div class="actions">
+        <label class="load-button" for="file-input"><span aria-hidden="true">↥</span> Open PLY</label>
+        <input id="file-input" type="file" accept=".ply,application/octet-stream" hidden>
+        <button id="reset-button" type="button" title="Reset camera">Reset view</button>
+      </div>
+    </header>
+    <section id="status" class="status" aria-live="polite">
+      <div class="status-kicker"><span class="live-dot"></span> VIEWPORT READY</div>
+      <h1>Bring a scene into focus.</h1>
+      <p>Open a Gaussian checkpoint or drop a <code>.ply</code> anywhere on the canvas.</p>
+      <div class="drop-glyph" aria-hidden="true"><span>PLY</span><i></i><i></i><i></i></div>
+      <button id="choose-button" class="choose-button" type="button">Choose checkpoint <span aria-hidden="true">↗</span></button>
+      <p class="gesture-note">Drag to orbit <b>·</b> Shift/right-drag to pan <b>·</b> Scroll to zoom</p>
+    </section>
+    <aside id="error" class="error" role="alert" hidden></aside>
+    <footer class="hud">
+      <div class="model-info"><span class="hud-label">MODEL</span><strong id="file-name">No checkpoint loaded</strong><span id="count">— splats</span></div>
+      <div class="fps-info"><span class="hud-label">RENDER</span><strong><span id="fps">—</span> FPS</strong><span id="render-note">WebGL2 · sorted splats</span></div>
+      <div class="help"><span class="mouse-icon" aria-hidden="true">◉</span><span>Drag to explore<br><small>Shift or right button to pan</small></span></div>
+    </footer>
+    <div id="drop-overlay" class="drop-overlay" aria-hidden="true"><div><strong>Release to open</strong><span>Gaussian .ply checkpoint</span></div></div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

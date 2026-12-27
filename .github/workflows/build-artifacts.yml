@@ -1,0 +1,107 @@
+name: Build artifacts
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.runner }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: windows-2022
+            arch: x86_64
+            msvc: x64
+          - runner: windows-11-arm
+            arch: arm64
+            msvc: ARM64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libpng-dev libjpeg-dev glslang-tools libvulkan-dev mesa-vulkan-drivers
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja libpng jpeg-turbo glslang vulkan-headers vulkan-loader molten-vk
+
+      - name: Install Windows dependencies and configure
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Both runners are native, so the shader compiler runs on the target architecture.
+          $triplet = '${{ matrix.msvc }}'.ToLowerInvariant() + '-windows-static'
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          vcpkg install --triplet $triplet libpng libjpeg-turbo vulkan-headers vulkan-loader 'glslang[tools]'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $prefix = "$root/installed/$triplet"
+          "$prefix/bin" >> $env:GITHUB_PATH
+          "VCPKG_PREFIX=$prefix" >> $env:GITHUB_ENV
+          $compiler = Get-ChildItem "$prefix/tools/glslang" -Filter 'glslang*.exe' |
+            Where-Object { $_.Name -in @('glslangValidator.exe', 'glslang.exe') } | Select-Object -First 1
+          if (!$compiler) { throw 'No native GLSL compiler found' }
+          cmake -S . -B build -A '${{ matrix.msvc }}' `
+            "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=$triplet" `
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' `
+            "-DVulkan_INCLUDE_DIR=$prefix/include" "-DVulkan_LIBRARY=$prefix/lib/vulkan-1.lib" `
+            "-DGLSLANG_VALIDATOR=$($compiler.FullName)" `
+            -DINSTANTGS_REQUIRE_VULKAN=ON
+
+      - name: Configure Unix
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DINSTANTGS_REQUIRE_VULKAN=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: Package and smoke test Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory artifact | Out-Null
+          Copy-Item build/Release/instantgs.exe artifact/
+          Copy-Item "$env:VCPKG_PREFIX/bin/vulkan-1.dll" artifact/
+          Copy-Item "$env:VCPKG_PREFIX/share/vulkan-loader/copyright" artifact/Vulkan-Loader-LICENSE.txt
+          "Platform: ${{ matrix.runner }}`nArchitecture: ${{ matrix.arch }}" | Set-Content artifact/BUILD.txt
+          Set-Location artifact
+          ./instantgs.exe train --help
+
+      - name: Package and smoke test Unix CLI
+        if: runner.os != 'Windows'
+        run: |
+          mkdir artifact smoke
+          printf 'Platform: %s\nArchitecture: %s\n' '${{ matrix.runner }}' '${{ matrix.arch }}' > build/BUILD.txt
+          tar -czf artifact/instantgs.tar.gz -C build instantgs BUILD.txt
+          tar -xzf artifact/instantgs.tar.gz -C smoke
+          cd smoke
+          ./instantgs train --help
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instantgs-${{ matrix.runner }}-${{ matrix.arch }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14

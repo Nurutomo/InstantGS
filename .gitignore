@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+*.o
+*.d
 *.so
 build/
 dist/
@@ -12,3 +14,6 @@ data
 /360_v2.zip
 /360_extra_scenes.zip
 /tandt_db.zip
+/build/
+/instantgs-c
+/tests/test_all

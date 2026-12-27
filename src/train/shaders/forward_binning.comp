@@ -1,0 +1,49 @@
+#version 450
+// Count and emit share the same footprint predicate. Each lane owns a splat.
+layout(local_size_x=64) in;
+struct Projection { vec4 xyab, czro, rgbv, factor; };
+layout(std430,binding=0) readonly buffer Inputs { Projection items[]; };
+layout(std430,binding=1) buffer Tiles { uint words[]; };
+layout(push_constant) uniform Info { uint count, cols, rows, width, height, emit; float compact_box_mult; } info;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= info.count) return;
+    Projection g = items[id];
+    if (g.rgbv.w < 0.5 || g.czro.w < 1.0 / 256.0) return;
+    vec2 p = g.xyab.xy - 0.5;
+    vec3 q = vec3(g.xyab.zw, g.czro.x) * 0.7213475204444817;
+    float det = q.x * q.z - q.y * q.y;
+    if (!(q.x > 0.0 && det > 0.0) || isinf(det)) return;
+    float t = log2(g.czro.w * 256.0);
+    float cut = t + 0.0625 + (8.0*q.x*q.z/det*t + 256.0*q.x + 64.0*q.z) / 262144.0;
+    t *= info.compact_box_mult;
+    vec2 radius = sqrt(t / det * q.zx);
+    vec2 margin = sqrt(cut / det * q.zx);
+    vec2 first = max(ceil(p - margin), vec2(0));
+    vec2 last = min(floor(p + margin), vec2(info.width - 1u, info.height - 1u));
+    if (any(greaterThan(first,last))) return;
+    vec2 size = vec2(16,8);
+    vec2 lo = max(first / size, (p-radius)/size);
+    vec2 hi = min(last / size, (p+radius)/size);
+    if (any(lessThan(hi,vec2(0))) || any(greaterThanEqual(lo,vec2(info.cols,info.rows)))) return;
+    ivec2 begin = ivec2(lo), end = ivec2(hi);
+    // Intersect each horizontal strip with the ellipse, including both x extrema.
+    float shift = q.y * radius.x / q.z;
+    for (int y = begin.y; y <= end.y; ++y) {
+        vec2 dy = clamp(vec2(y,y+1)*8.0-p.y, -radius.y, radius.y);
+        vec2 root = sqrt(max(vec2(0), t*q.x - det*dy*dy));
+        vec2 left = p.x + (-q.y*dy-root)/q.x;
+        vec2 right = p.x + (-q.y*dy+root)/q.x;
+        float xmin = dy.x <= shift && shift <= dy.y ? p.x-radius.x : min(left.x,left.y);
+        float xmax = dy.x <= -shift && -shift <= dy.y ? p.x+radius.x : max(right.x,right.y);
+        int start = int(clamp(xmin/16.0,float(begin.x),float(end.x+1)));
+        int stop = int(clamp(xmax/16.0+1.0,float(begin.x),float(end.x+1)));
+        for (int x = start; x < stop; ++x) {
+            uint base = 3u * (uint(y)*info.cols + uint(x));
+            uint rank = atomicAdd(words[base+1u], 1u);
+            if (info.emit != 0u)
+                words[3u*info.cols*info.rows + words[base] + rank] = id;
+        }
+    }
+}
