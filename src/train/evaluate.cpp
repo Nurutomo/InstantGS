@@ -23,7 +23,7 @@ float ssim_view(const std::vector<float> &prediction, const std::vector<float> &
     constexpr float c2 = 0.03f * 0.03f;
     constexpr int radius = 5;
     constexpr double sigma = 1.5;
-    const auto tap = [](int offset) {
+    const auto tap = [sigma](int offset) {
         const double x = static_cast<double>(offset);
         return std::exp(-(x * x) / (2.0 * sigma * sigma));
     };
