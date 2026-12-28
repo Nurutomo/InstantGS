@@ -9,6 +9,7 @@
 #include "vulkan_forward.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -45,7 +46,10 @@ public:
                     const CompiledSchedule &schedule, const TrainingConfig &config,
                     std::string &error);
     bool load_checkpoint(const std::string &model_path, int iteration, std::string &error);
-    bool run(std::string &error);
+    // Returning false stops training with the completed update intact and propagates error.
+    using PostUpdate = std::function<bool(const TrainingIterationStats &, std::string &error)>;
+    bool run(std::string &error, const PostUpdate &after_update = {});
+    VkPhysicalDeviceType device_type() const noexcept;
     bool run_iteration(int iteration, std::string &error);
     bool save_checkpoint(const std::string &model_path, int iteration, std::string &error) const;
 

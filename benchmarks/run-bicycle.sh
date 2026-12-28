@@ -31,11 +31,13 @@ mkdir -p "$work/comparison/bicycle/point_cloud/iteration_${iterations}"
 cp "$ply" "$work/comparison/bicycle/point_cloud/iteration_${iterations}/point_cloud.ply"
 export VK_DRIVER_FILES
 "$binary" full-eval --scene bicycle --iterations "$iterations" --skip-training --mipnerf360 "$work/dataset" --output-path "$work/comparison" --skip-metrics
-cp "$work/comparison/bicycle/test/ours_${iterations}/gt/00000.png" "$work/original.png"
-cp "$work/comparison/bicycle/test/ours_${iterations}/renders/00000.png" "$work/splat.png"
-node --input-type=module - "$work/bicycle.json" "$iterations" "$wall_ms" "$results" "$work/model.ply" "$work/comparison/bicycle/test/ours_${iterations}/gt/00000.png" <<'NODE'
+frames="$work/comparison/bicycle/test/ours_${iterations}"
+mv "$frames"/{gt,renders,cameras.json} "$work/"
+commit=${GITHUB_SHA:-$(git -C "$(dirname "$0")/.." rev-parse HEAD)}
+node --input-type=module - "$work/bicycle.json" "$iterations" "$wall_ms" "$results" "$work/model.ply" "$work/cameras.json" "$commit" <<'NODE'
 import {readFileSync, writeFileSync} from 'node:fs';
-const [path, iterations, wallMs, metricsPath, plyPath] = process.argv.slice(2);
+const [path, iterations, wallMs, metricsPath, plyPath, manifest, commit] = process.argv.slice(2);
+const view = JSON.parse(readFileSync(manifest, 'utf8')).cameras.find(c => c.split === 'eval');
 const result = JSON.parse(readFileSync(metricsPath, 'utf8'))[`ours_${iterations}`];
 const count = Number(readFileSync(plyPath, 'utf8').match(/^element vertex (\d+)$/m)?.[1]);
 if (!Number.isSafeInteger(count) || count < 1 || !Number.isFinite(result.PSNR) || !Number.isFinite(result.SSIM))
@@ -43,9 +45,10 @@ if (!Number.isSafeInteger(count) || count < 1 || !Number.isFinite(result.PSNR) |
 writeFileSync(path, JSON.stringify({scene: 'Mip-NeRF 360 Bicycle', iteration_setting: Number(iterations),
   updates_completed: Number(iterations) - 1, wall_ms: Number(wallMs), PSNR: result.PSNR, SSIM: result.SSIM,
   gaussian_count: count, model: 'model.ply', preview: 'preview.png',
-  comparison_view: '_DSC8679', comparison_width: 618, comparison_height: 411,
-  source_commit: process.env.BENCHMARK_SOURCE_COMMIT ?? 'local working tree',
+  comparison_view: view.name, comparison_width: view.width, comparison_height: view.height,
+  source_commit: process.env.BENCHMARK_SOURCE_COMMIT ?? commit,
   hardware: process.env.BENCHMARK_HARDWARE ?? `${process.platform} ${process.arch}`,
   backend: `Mesa lavapipe ${process.env.MESA_VERSION ?? 'version not recorded'}`}, null, 2) + '\n');
 NODE
-node "$(dirname "$0")/report.mjs" "$work" "$output" "${GITHUB_REPOSITORY:-local}" "${GITHUB_SHA:-$(git -C "$(dirname "$0")/.." rev-parse HEAD)}" "${GITHUB_RUN_ID:-0}"
+# This output includes every held-out source image. Keep it local, separate from Pages.
+node "$(dirname "$0")/report.mjs" "$work" "$output" "${GITHUB_REPOSITORY:-local/InstantGS}" "$commit" "${GITHUB_RUN_ID:-0}" --local

@@ -3,6 +3,7 @@
 #ifdef INSTANTGS_HAVE_VULKAN
 #include "train/evaluate.hpp"
 #endif
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -193,22 +194,55 @@ int run_scene(const SceneRun &run) {
             return 1;
         }
         std::printf("Backend: %s\n", trainer.backend_status().c_str());
-        if (!trainer.run(error)) {
-            std::fprintf(stderr, "instantgs train: %s\n", error.c_str());
-            return 1;
+        const auto type = trainer.device_type();
+        const char *device = "other";
+        switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: device = "cpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: device = "integrated_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: device = "discrete_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: device = "virtual_gpu"; break;
+        default: break;
         }
-        for (const instantgs::TrainingIterationStats &record : trainer.history()) {
+        const int cadence = type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 10 : 100;
+        const auto save = [&](int iteration, std::string &message) {
+            if (run.metrics_only) return true;
+            if (!trainer.save_checkpoint(model_path, iteration, message)) return false;
+            std::printf("Saved checkpoint to %s/point_cloud/iteration_%d/point_cloud.ply\n",
+                        model_path.c_str(), iteration);
+            std::fflush(stdout);
+            return true;
+        };
+
+        using Clock = std::chrono::steady_clock;
+        const int total_updates = config.iterations - 1;
+        const auto start = Clock::now();
+        auto update_start = start;
+        double training_ms = 0;
+        int samples = 0;
+        const auto progress = [&](const TrainingIterationStats &record, std::string &message) {
+            const auto now = Clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
+            training_ms += std::chrono::duration<double, std::milli>(now - update_start).count();
+            ++samples;
+            const auto eta = samples < 2 ? "null" :
+                std::to_string(std::llround(training_ms / samples * (total_updates - record.iteration)));
+            const auto loss = std::isfinite(record.loss) ? std::to_string(record.loss) : "null";
+            std::printf("[TRAIN_PROGRESS] {\"iteration\":%d,\"totalUpdates\":%d,\"loss\":%s,"
+                        "\"gaussians\":%zu,\"elapsedMs\":%lld,\"etaMs\":%s,\"deviceType\":\"%s\","
+                        "\"checkpointEvery\":%d}\n", record.iteration, total_updates, loss.c_str(),
+                        record.gaussians, static_cast<long long>(elapsed.count()), eta.c_str(), device, cadence);
             if (record.iteration % 100 == 0 || record.iteration == 1)
                 std::printf("[ITER %d] loss %.6f Gaussians %zu\n", record.iteration, record.loss,
                             record.gaussians);
-        }
-        if (!run.metrics_only && resume_iteration != options.iterations) {
-            if (!trainer.save_checkpoint(model_path, options.iterations, error)) {
-                std::fprintf(stderr, "instantgs train: %s\n", error.c_str());
-                return 1;
-            }
-            std::printf("Saved checkpoint to %s/point_cloud/iteration_%d/point_cloud.ply\n",
-                        model_path.c_str(), options.iterations);
+            std::fflush(stdout);
+            if (record.iteration % cadence == 0 && !save(record.iteration, message)) return false;
+            update_start = Clock::now(); // Exclude logging and checkpoint I/O from the ETA.
+            return true;
+        };
+        if (!trainer.run(error, progress) ||
+            (resume_iteration != options.iterations && !save(options.iterations, error))) {
+            std::fprintf(stderr, "instantgs train: %s\n", error.c_str());
+            return 1;
         }
         if (run.eval && (!run.skip_metrics || run.export_images))
             return evaluate_scene(run, scene, trainer.state().model);

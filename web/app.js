@@ -121,12 +121,20 @@ function startViewer() {
   function requestDraw() {
     if (!wakeFrame) wakeFrame = requestAnimationFrame(draw);
   }
+  const worldUp = [0, 1, 0];
+  let frame = null;
+  // Orbit fixes the target; free look applies the same offset backwards to fix the eye.
+  function offsetCamera(out, origin, distance) {
+    const horizontal = distance * Math.cos(model.pitch);
+    const x = horizontal * Math.sin(model.yaw), y = distance * Math.sin(model.pitch), z = horizontal * Math.cos(model.yaw);
+    out[0] = origin[0] + (frame ? x * frame.rx + y * frame.ux - z * frame.fx : x);
+    out[1] = origin[1] + (frame ? x * frame.ry + y * frame.uy - z * frame.fy : y);
+    out[2] = origin[2] + (frame ? x * frame.rz + y * frame.uz - z * frame.fz : z);
+  }
   function camera() {
-    const cp = Math.cos(model.pitch), sp = Math.sin(model.pitch), cy = Math.cos(model.yaw), sy = Math.sin(model.yaw);
-    eye[0] = model.target[0] + model.distance * cp * sy;
-    eye[1] = model.target[1] + model.distance * sp;
-    eye[2] = model.target[2] + model.distance * cp * cy;
-    return makeCameraBasis(eye, model.target, [0, 1, 0], canvas.width, canvas.height, model.fov);
+    offsetCamera(eye, model.target, model.distance);
+    const up = frame ? [frame.ux, frame.uy, frame.uz] : worldUp;
+    return makeCameraBasis(eye, model.target, up, canvas.width, canvas.height, model.fov);
   }
   function uploadSplats() {
     const data = model.data;
@@ -179,8 +187,12 @@ function startViewer() {
     model.count = visible;
     model.dirty = false;
   }
-  function draw() {
+  let previousFrame = performance.now();
+  function draw(timestamp) {
     wakeFrame = 0;
+    const dt = Math.max(0, Math.min(0.1, (timestamp - previousFrame) / 1000));
+    previousFrame = timestamp;
+    if (keys.size) updateFlight(dt);
     if (resize()) model.dirty = true;
     if (gl.isContextLost()) { requestDraw(); return; }
     if (model.data && model.dirty) {
@@ -209,14 +221,14 @@ function startViewer() {
       fpsLabel.textContent = String(Math.round(frames * 1000 / (now - lastFrame)));
       frames = 0; lastFrame = now;
     }
-    requestAnimationFrame(draw);
+    requestDraw();
   }
   resize();
   requestDraw();
   new ResizeObserver(requestDraw).observe(canvas);
   window.addEventListener('resize', requestDraw);
 
-  async function loadFile(file) {
+  async function loadFile(file, example = false) {
     if (!file || !file.name.toLowerCase().endsWith('.ply')) {
       showError('Choose a .ply Gaussian checkpoint.');
       return;
@@ -227,11 +239,11 @@ function startViewer() {
       const parsed = await parsePlyWasm(await file.arrayBuffer());
       if (generation !== loadGeneration) return;
       model.data = parsed;
-      model.target = parsed.bounds.center.slice();
-      model.radius = parsed.bounds.radius;
-      model.distance = fitDistance(model.radius);
-      model.yaw = 0; model.pitch = 0;
-      model.count = 0; model.dirty = true;
+      views.hidden = true;
+      views.replaceChildren(new Option('Free view', ''));
+      resetCamera();
+      if (example && canvas.dataset.camerasUrl) loadViews(parsed);
+      model.count = 0;
       countLabel.textContent = `${parsed.count.toLocaleString()} ${parsed.pointCloud ? 'points' : 'splats'}`;
       requestDraw();
       fileName.textContent = file.name; status.hidden = true;
@@ -245,6 +257,7 @@ function startViewer() {
     loadFile(file);
   });
   window.addEventListener('instantgs-load-ply', event => loadFile(event.detail));
+  if (['127.0.0.1', 'localhost'].includes(location.hostname)) setupTraining(loadFile);
   document.querySelector('#choose-button').addEventListener('click', () => input.click());
   const exampleButton = document.querySelector('#example-button');
   if (exampleButton) exampleButton.addEventListener('click', () => loadExample());
@@ -254,49 +267,188 @@ function startViewer() {
     if (!url) { showError('Bicycle example is not configured for this viewer.'); return; }
     fetch(new URL(url, document.baseURI), {cache: 'no-cache'})
       .then(response => { if (!response.ok) throw new Error(`Bicycle example request failed (${response.status}).`); return response.blob(); })
-      .then(blob => { if (generation === loadGeneration) loadFile(new File([blob], 'bicycle.ply')); })
+      .then(blob => { if (generation === loadGeneration) loadFile(new File([blob], 'bicycle.ply'), true); })
       .catch(err => { if (generation === loadGeneration) showError(err?.message || 'Could not load Bicycle example.'); });
   }
   if (canvas.dataset.autoloadExample === 'true') loadExample();
-  document.querySelector('#reset-button').addEventListener('click', () => {
+  let pointer = null;
+  const keys = new Set();
+  const mode = document.createElement('select');
+  mode.setAttribute('aria-label', 'Camera mode');
+  mode.add(new Option('Free flight', 'flight'));
+  mode.add(new Option('Orbit', 'orbit'));
+  const help = document.createElement('span');
+  help.id = 'camera-help';
+  const views = document.createElement('select');
+  views.hidden = true;
+  views.id = 'camera-select';
+  views.setAttribute('aria-label', 'Scene camera');
+  const comparison = document.createElement('aside');
+  comparison.id = 'comparison';
+  comparison.hidden = true;
+  comparison.innerHTML = `<div><img alt="Gaussian splat render"><img alt="Original camera image"></div>
+    <label>Original <input type="range" value="50" aria-label="Reveal original image over render"> Render</label>`;
+  canvas.after(comparison);
+  const [render, original] = comparison.querySelectorAll('img');
+  const slider = comparison.querySelector('input');
+  slider.oninput = () => { original.style.clipPath = `inset(0 ${100 - slider.value}% 0 0)`; };
+  slider.oninput();
+  function showComparison(view) {
+    const pair = view.original === 'original.png' && view.render === 'splat.png';
+    const local = /^gt\/\d{5}\.png$/.test(view.original) && view.render === `renders/${view.original.slice(3)}`;
+    comparison.hidden = view.split !== 'eval' || !(pair || local);
+    if (comparison.hidden) return;
+    const base = new URL(canvas.dataset.camerasUrl, document.baseURI);
+    original.src = new URL(view.original, base);
+    render.src = new URL(view.render, base);
+  }
+  document.querySelector('.help').replaceChildren(mode, views, help);
+  let cameras = [];
+  async function loadViews(data) {
+    try {
+      const response = await fetch(new URL(canvas.dataset.camerasUrl, document.baseURI));
+      if (!response.ok) return;
+      const manifest = await response.json();
+      if (model.data !== data || manifest.version !== 1 || !Array.isArray(manifest.cameras)) return;
+      const vector = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+      cameras = manifest.cameras.filter(c => c && [c.eye, c.forward, c.up].every(vector) &&
+        Number.isFinite(c.fovY) && c.fovY > 0 && c.fovY < Math.PI && Math.hypot(...c.forward) > 0);
+      cameras.forEach((c, i) => views.add(new Option(`${c.split} · ${c.name}`, String(i))));
+      views.hidden = !cameras.length;
+    } catch (err) {
+      console.warn('Scene cameras unavailable; using free view.', err);
+    }
+  }
+  views.addEventListener('change', () => {
+    const view = cameras[views.value];
+    if (!view) { resetCamera(); return; }
+    stopControls();
+    showComparison(view);
+    // Preserve the source camera's roll as the local horizon for subsequent flight.
+    const target = view.eye.map((v, i) => v + view.forward[i]);
+    model.fov = view.fovY * 180 / Math.PI;
+    frame = makeCameraBasis(view.eye, target, view.up, canvas.width, canvas.height, model.fov);
+    model.yaw = model.pitch = 0;
+    model.distance = fitDistance(model.radius);
+    offsetCamera(model.target, view.eye, -model.distance);
+    model.dirty = true;
+  });
+  canvas.tabIndex = 0;
+  canvas.setAttribute('aria-describedby', help.id);
+  function updateHelp() {
+    help.textContent = mode.value === 'flight'
+      ? 'Click scene · Drag or arrows to look · WASD move · Q/E down/up · Shift faster'
+      : 'Drag to orbit · Shift or right-drag to pan · Scroll to zoom';
+    document.querySelector('.gesture-note').textContent = help.textContent;
+  }
+  updateHelp();
+  function stopControls() {
+    keys.clear();
+    pointer = null;
+  }
+  mode.addEventListener('change', () => {
+    stopControls();
+    updateHelp();
+    canvas.focus();
+  });
+  function resetCamera() {
+    stopControls();
+    frame = null;
+    comparison.hidden = true;
+    views.value = '';
+    model.fov = 45;
     model.yaw = 0; model.pitch = 0;
     model.target = model.data ? model.data.bounds.center.slice() : [0, 0, 0];
     model.radius = model.data ? model.data.bounds.radius : 1;
     model.distance = fitDistance(model.radius);
     model.dirty = true;
+  }
+  document.querySelector('#reset-button').addEventListener('click', () => {
+    resetCamera();
+    canvas.focus();
   });
-  let pointer = null;
+  function look(yaw, pitch) {
+    const flight = mode.value === 'flight';
+    if (flight) offsetCamera(eye, model.target, model.distance);
+    model.yaw = (model.yaw - yaw) % (2 * Math.PI);
+    model.pitch = Math.max(-1.52, Math.min(1.52, model.pitch + pitch));
+    if (flight) offsetCamera(model.target, eye, -model.distance);
+    cameraChanged();
+  }
+  function cameraChanged() {
+    if (views.value) {
+      views.value = '';
+      comparison.hidden = true;
+    }
+    model.dirty = true;
+  }
+  function move(forward, right, up, step) {
+    const cam = camera();
+    const dx = forward * cam.fx + right * cam.rx + up * (frame?.ux ?? 0);
+    const dy = forward * cam.fy + right * cam.ry + up * (frame?.uy ?? 1);
+    const dz = forward * cam.fz + right * cam.rz + up * (frame?.uz ?? 0);
+    const scale = step / Math.max(1, Math.hypot(dx, dy, dz));
+    model.target[0] += dx * scale;
+    model.target[1] += dy * scale;
+    model.target[2] += dz * scale;
+    cameraChanged();
+  }
+  function updateFlight(dt) {
+    const yaw = keys.has('ArrowRight') - keys.has('ArrowLeft');
+    const pitch = keys.has('ArrowDown') - keys.has('ArrowUp');
+    if (yaw || pitch) look(yaw * dt * 1.5, pitch * dt * 1.5);
+    const forward = keys.has('KeyW') - keys.has('KeyS');
+    const right = keys.has('KeyD') - keys.has('KeyA');
+    const up = keys.has('KeyE') - keys.has('KeyQ');
+    const fast = keys.has('ShiftLeft') || keys.has('ShiftRight');
+    if (forward || right || up) move(forward, right, up, fitDistance(model.radius) * dt * (fast ? 1.2 : 0.4));
+  }
+  canvas.addEventListener('keydown', e => {
+    if (e.key === 'Escape') stopControls();
+    if (!model.data || mode.value !== 'flight' || document.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!/^(Key[WASDQE]|Arrow(Up|Down|Left|Right)|Shift(Left|Right))$/.test(e.code)) return;
+    e.preventDefault();
+    if (!e.repeat) keys.add(e.code);
+  });
+  canvas.addEventListener('keyup', e => keys.delete(e.code));
+  canvas.addEventListener('blur', stopControls);
+  window.addEventListener('blur', stopControls);
+  document.addEventListener('visibilitychange', stopControls);
   canvas.addEventListener('pointerdown', (e) => {
-    pointer = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+    if (!e.isPrimary) return;
+    canvas.focus({ preventScroll: true });
+    const pan = e.button === 2 || (mode.value === 'orbit' && e.shiftKey);
+    pointer = { id: e.pointerId, x: e.clientX, y: e.clientY, pan };
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', (e) => {
-    if (!pointer) return;
+    if (pointer?.id !== e.pointerId) return;
     const dx = e.clientX - pointer.x, dy = e.clientY - pointer.y;
     pointer.x = e.clientX; pointer.y = e.clientY;
     if (pointer.pan) {
       const scale = model.distance * 0.0018;
-      const cy = Math.cos(model.yaw), sy = Math.sin(model.yaw);
-      const cp = Math.cos(model.pitch), sp = Math.sin(model.pitch);
-      // Camera right = (cy, 0, -sy), camera up = (-sp*sy, cp, -sp*cy).
-      model.target[0] += scale * (-dx * cy - dy * sp * sy);
-      model.target[1] += scale * (dy * cp);
-      model.target[2] += scale * (dx * sy - dy * sp * cy);
+      const cam = camera();
+      model.target[0] += scale * (-dx * cam.rx + dy * cam.ux);
+      model.target[1] += scale * (-dx * cam.ry + dy * cam.uy);
+      model.target[2] += scale * (-dx * cam.rz + dy * cam.uz);
+      cameraChanged();
     } else {
-      model.yaw -= dx * 0.006;
-      model.pitch = Math.max(-1.52, Math.min(1.52, model.pitch + dy * 0.006));
+      look(dx * 0.006, dy * 0.006);
     }
-    model.dirty = true;
   });
-  canvas.addEventListener('pointerup', () => { pointer = null; });
-  canvas.addEventListener('pointercancel', () => { pointer = null; });
-  canvas.addEventListener('lostpointercapture', () => { pointer = null; });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    canvas.addEventListener(type, e => { if (pointer?.id === e.pointerId) pointer = null; });
+  }
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
+    if (mode.value === 'flight') {
+      move(1, 0, 0, fitDistance(model.radius) * Math.max(-0.2, Math.min(0.2, -e.deltaY * 0.0006)));
+      return;
+    }
     const zoom = Math.exp(e.deltaY * 0.001);
     model.distance = Math.max(model.radius * 0.05, Math.min(model.radius * 100, model.distance * zoom));
-    model.dirty = true;
+    cameraChanged();
   }, { passive: false });
   for (const type of ['dragenter', 'dragover']) {
     canvas.addEventListener(type, e => { e.preventDefault(); dropOverlay.classList.add('active'); });
@@ -313,6 +465,128 @@ function startViewer() {
     model.dirty = true;
     clearError();
   });
+}
+
+async function setupTraining(loadFile) {
+  const api = '/api/training';
+  const config = await fetch(api).then(r => r.ok && r.json()).catch(() => null);
+  if (!config?.enabled) return;
+  const panel = document.createElement('details');
+  panel.id = 'training-panel';
+  panel.className = 'training';
+  panel.innerHTML = `<summary>Local training</summary>
+    <form id="training-service">
+      <label>Service port <input id="training-live-port" type="number" min="1" max="65535" required></label>
+      <button type="submit">Open service in new tab</button>
+    </form>
+    <form id="training-form">
+      <label>Dataset <select id="training-dataset" name="dataset" required></select></label>
+      <label>Images <select id="training-images" name="images" required></select></label>
+      <label>Iterations <input id="training-iterations" name="iterations" type="number" min="2" max="8192" value="1000" required></label>
+      <button id="training-start" type="submit">Start training</button>
+      <output></output><progress id="training-progress" hidden aria-label="Training progress"></progress>
+      <span></span><pre id="training-log" tabindex="0" aria-label="Trainer log" hidden></pre>
+      <button id="training-open" type="button" hidden>Open trained PLY</button>
+    </form>`;
+  canvas.after(panel);
+  const port = panel.querySelector('#training-live-port');
+  port.value = location.port || '80';
+  port.form.onsubmit = e => {
+    e.preventDefault();
+    const url = new URL('/', location.origin);
+    url.port = port.valueAsNumber;
+    window.open(url.href, '_blank', 'noopener,noreferrer');
+  };
+  const form = panel.querySelector('#training-form');
+  const { dataset, images, iterations } = form.elements;
+  const [start, open] = form.querySelectorAll('button');
+  const message = form.querySelector('output'), progress = form.querySelector('progress');
+  const stats = form.querySelector('span'), log = form.querySelector('pre');
+  const datasets = config.datasets;
+  if (!datasets.length) {
+    start.disabled = true;
+    message.value = 'No COLMAP datasets found under the training root.';
+    return;
+  }
+  for (const d of datasets) dataset.add(new Option(d.id));
+  function updateImages() {
+    images.replaceChildren(...datasets[dataset.selectedIndex].images.map(name => new Option(name)));
+  }
+  dataset.onchange = updateImages;
+  updateImages();
+  function showProgress(p) {
+    progress.hidden = false;
+    progress.max = p.totalUpdates;
+    progress.value = p.iteration;
+    const fields = [`${p.iteration}/${p.totalUpdates} updates`, `Loss ${p.loss ?? '—'}`, `${p.gaussians?.toLocaleString() ?? '—'} Gaussians`];
+    if (p.deviceType) fields.push(p.deviceType);
+    if (Number.isFinite(p.elapsedMs)) fields.push(`${Math.round(p.elapsedMs / 1000)}s elapsed`);
+    if (Number.isFinite(p.etaMs)) fields.push(`ETA ${Math.ceil(p.etaMs / 1000)}s`);
+    if (p.checkpointEvery) fields.push(`Checkpoint every ${p.checkpointEvery}`);
+    stats.textContent = fields.join(' · ');
+  }
+  function watch(job) {
+    let stream;
+    const lines = [];
+    function update(state) {
+      const running = state.status === 'running';
+      for (const field of [dataset, images, iterations, start]) field.disabled = running;
+      message.value = `${state.dataset}: ${state.error || state.status}`;
+      if (state.progress) showProgress(state.progress);
+      if (!running) stream?.close();
+      open.hidden = !state.checkpointUrl;
+      open.onclick = async () => {
+        open.disabled = true;
+        try {
+          const response = await fetch(state.checkpointUrl, { mode: 'same-origin' });
+          if (!response.ok) throw Error('Checkpoint unavailable');
+          await loadFile(new File([await response.blob()], `${state.dataset}-${state.iterations}.ply`));
+          panel.open = false;
+        } catch (err) { message.value = err.message; }
+        finally { open.disabled = false; }
+      };
+    }
+    update(job);
+    if (job.status !== 'running') {
+      log.textContent = job.logs.join('\n');
+      log.hidden = !job.logs.length;
+      return;
+    }
+    stream = new EventSource(`${api}/${job.id}/events`);
+    stream.onopen = () => { lines.length = 0; };
+    stream.addEventListener('log', e => {
+      lines.push(JSON.parse(e.data).line);
+      if (lines.length > 200) lines.shift();
+      log.hidden = false;
+      log.textContent = lines.join('\n');
+      log.scrollTop = log.scrollHeight;
+    });
+    stream.addEventListener('progress', e => showProgress(JSON.parse(e.data)));
+    stream.addEventListener('state', e => update(JSON.parse(e.data)));
+    stream.onerror = () => { message.value = 'Training connection lost. Reload if it does not reconnect.'; };
+  }
+  form.onsubmit = async e => {
+    e.preventDefault();
+    start.disabled = true;
+    message.value = 'Starting training…';
+    const options = { dataset: dataset.value, images: images.value, iterations: iterations.valueAsNumber };
+    try {
+      const response = await fetch(api, { method: 'POST', redirect: 'error',
+        headers: { 'Content-Type': 'application/json', 'X-Training-Token': config.token }, body: JSON.stringify(options) });
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || 'Training could not start.');
+      progress.hidden = log.hidden = true;
+      stats.textContent = '';
+      watch(result.job);
+    } catch (err) { message.value = err.message; start.disabled = false; }
+  };
+  if (config.job) {
+    dataset.value = config.job.dataset;
+    updateImages();
+    images.value = config.job.images;
+    iterations.value = config.job.iterations;
+    watch(config.job);
+  }
 }
 
 function makeProgram(vsSource, fsSource) {

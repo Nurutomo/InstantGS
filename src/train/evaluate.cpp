@@ -7,7 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <sstream>
 
 namespace instantgs {
 namespace {
@@ -15,6 +19,37 @@ namespace {
 bool fail(std::string &error, const std::string &message) {
     error = message;
     return false;
+}
+
+const std::string &camera_name(const SceneCamera &camera) {
+    return camera.image_name.empty() ? camera.name : camera.image_name;
+}
+
+void append_camera(std::ostream &out, const SceneCamera &camera, std::uint64_t width,
+                   std::uint64_t height, const char *frame = nullptr) {
+    out << "  {\"name\":\"";
+    for (unsigned char ch : camera_name(camera)) {
+        if (ch < 32) {
+            char escaped[7];
+            std::snprintf(escaped, sizeof escaped, "\\u%04x", static_cast<unsigned>(ch));
+            out << escaped;
+        } else {
+            if (ch == '"' || ch == '\\') out << '\\';
+            out << ch;
+        }
+    }
+    out << "\",\"split\":\"" << (frame ? "eval" : "train") << "\",\"width\":" << width
+        << ",\"height\":" << height << ",\"fovX\":" << camera.fov_x << ",\"fovY\":" << camera.fov_y;
+    // COLMAP camera-to-world columns: right, down, forward, center.
+    const auto &p = camera.world_pose;
+    auto column = [&](int i, int sign) {
+        out << '[' << sign * p[0][i] << ',' << sign * p[1][i] << ',' << sign * p[2][i] << ']';
+    };
+    out << ",\"eye\":"; column(3, 1);
+    out << ",\"forward\":"; column(2, 1);
+    out << ",\"up\":"; column(1, -1);
+    if (frame) out << ",\"original\":\"gt/" << frame << "\",\"render\":\"renders/" << frame << '"';
+    out << '}';
 }
 
 float ssim_view(const std::vector<float> &prediction, const std::vector<float> &target,
@@ -80,11 +115,27 @@ bool evaluate_views(VulkanForwardPipeline &pipeline, const gaussian_cloud &model
     Lpips lpips;
     if (!lpips_weights.empty() && !lpips.load(lpips_weights, error)) return false;
     auto eval_rows = scene.metadata.eval_rows;
-    std::sort(eval_rows.begin(), eval_rows.end(), [&](std::size_t a, std::size_t b) {
-        return scene.metadata.cameras[a].image_name < scene.metadata.cameras[b].image_name;
-    });
+    std::vector<std::size_t> train_rows;
+    std::ostringstream manifest;
+    if (!frame_dir.empty()) {
+        train_rows = scene.metadata.train_rows;
+        manifest.imbue(std::locale::classic());
+        manifest << std::setprecision(12) << "{\"version\":1,\"cameras\":[\n";
+    }
+    const auto &cameras = scene.metadata.cameras;
+    for (auto rows : {&eval_rows, &train_rows}) {
+        for (auto row : *rows) {
+            if (row >= cameras.size()) return fail(error, "camera row is out of range");
+            const auto &c = cameras[row];
+            if (!std::isfinite(c.fov_x) || !std::isfinite(c.fov_y)) return fail(error, "invalid camera FOV");
+            for (const auto &axis : c.world_pose)
+                for (double x : axis) if (!std::isfinite(x)) return fail(error, "invalid camera pose");
+        }
+        std::stable_sort(rows->begin(), rows->end(), [&](std::size_t a, std::size_t b) {
+            return camera_name(cameras[a]) < camera_name(cameras[b]);
+        });
+    }
     for (std::size_t row : eval_rows) {
-        if (row >= scene.metadata.cameras.size()) return fail(error, "evaluation camera row is out of range");
         const SceneCamera &metadata = scene.metadata.cameras[row];
         const std::filesystem::path path = std::filesystem::path(scene.image_folder) / metadata.name;
         rgb_image target;
@@ -111,6 +162,8 @@ bool evaluate_views(VulkanForwardPipeline &pipeline, const gaussian_cloud &model
             std::snprintf(name, sizeof(name), "%05zu.png", metrics.views);
             if (!write_png((frames / "renders" / name).string(), rendered.rgb.data(), target.width, target.height, error) ||
                 !write_png((frames / "gt" / name).string(), target.rgb.data(), target.width, target.height, error)) return false;
+            if (metrics.views) manifest << ",\n";
+            append_camera(manifest, metadata, target.width, target.height, name);
         }
         ++metrics.views;
         if (!score_views) continue;
@@ -140,6 +193,19 @@ bool evaluate_views(VulkanForwardPipeline &pipeline, const gaussian_cloud &model
         metrics.psnr += psnr;
         metrics.ssim += ssim;
         if (!lpips_weights.empty()) metrics.lpips += metrics.per_view_lpips.back();
+    }
+    if (!frame_dir.empty()) {
+        bool comma = metrics.views != 0;
+        for (auto row : train_rows) {
+            const auto &c = cameras[row];
+            if (comma) manifest << ",\n";
+            append_camera(manifest, c, c.width, c.height);
+            comma = true;
+        }
+        std::ofstream file(frames / "cameras.json");
+        file << manifest.str() << "\n]}\n";
+        file.close();
+        if (!file) return fail(error, "cannot write evaluation cameras.json");
     }
     if (score_views && metrics.views != 0) {
         metrics.psnr /= metrics.views;

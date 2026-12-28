@@ -6,12 +6,27 @@ import {spawnSync} from 'node:child_process';
 import {parsePly} from '../web/ply.js';
 
 const model = readFileSync(new URL('./assets/model.ply', import.meta.url));
+const assets = JSON.parse(readFileSync(new URL('./assets/cameras.json', import.meta.url)));
+assert.equal(assets.version, 1);
+const heldOut = assets.cameras.filter(c => c.split === 'eval');
+assert.equal(heldOut.length, 25);
+const names = heldOut.map(c => c.name);
+assert.deepEqual(names, [...names].sort());
+assert.deepEqual(assets.cameras.filter(c => c.original || c.render).map(c => [c.name, c.original, c.render]),
+  [['_DSC8679', 'original.png', 'splat.png']]);
 const root = mkdtempSync(path.join(os.tmpdir(), 'instantgs-report-test-'));
 try {
   const work = path.join(root, 'work');
   const output = path.join(root, 'pages');
   mkdirSync(work);
   for (const name of ['original.png', 'splat.png']) writeFileSync(path.join(work, name), readFileSync(new URL('./assets/' + name, import.meta.url)));
+  const pose = {eye: [1, 2, 3], forward: [0, 0, -1], up: [0, 1, 0], fovX: 1, fovY: 0.7, width: 618, height: 411};
+  const manifest = {version: 1, cameras: [
+    {...pose, split: 'eval', name: '_DSC8679', original: 'gt/00000.png', render: 'renders/00000.png'},
+    {...pose, split: 'eval', name: 'second', original: 'gt/00001.png', render: 'renders/00001.png'},
+    {...pose, split: 'train', name: 'train'}
+  ]};
+  writeFileSync(path.join(work, 'cameras.json'), JSON.stringify(manifest));
   const wasm = path.join(root, 'wasm');
   mkdirSync(wasm);
   for (const name of ['instantgs.mjs', 'instantgs.wasm']) writeFileSync(path.join(wasm, name), name);
@@ -31,6 +46,13 @@ try {
   assert.equal(report.wall_ms, 123);
   assert.equal(report.artifacts.model, 'bicycle.ply');
   assert.equal(report.comparison_view, '_DSC8679');
+  assert.equal(report.artifacts.cameras, 'cameras.json');
+  const published = JSON.parse(readFileSync(path.join(output, report.artifacts.cameras)));
+  assert.deepEqual(published.cameras, [
+    {...manifest.cameras[0], original: 'original.png', render: 'splat.png'},
+    {...pose, split: 'eval', name: 'second'}, manifest.cameras[2]
+  ]);
+  assert.throws(() => readFileSync(path.join(output, 'gt/00001.png')), /ENOENT/);
   const modelPath = path.join(output, 'bicycle.ply');
   assert.equal(parsePly(readFileSync(modelPath)).count, 54275);
   assert.equal(readFileSync(path.join(output, 'bicycle-preview.png'), 'utf8'), 'image');
@@ -47,6 +69,22 @@ try {
   assert.match(html, /Open viewer by itself/);
   const viewer = readFileSync(path.join(output, 'viewer', 'index.html'), 'utf8');
   assert.ok(viewer.includes('data-example-url="../bicycle.ply" data-autoload-example="true"'));
+  assert.ok(viewer.includes('data-cameras-url="../cameras.json"'));
+  const local = path.join(root, 'local');
+  for (const dir of ['gt', 'renders']) mkdirSync(path.join(work, dir));
+  for (const camera of manifest.cameras.filter(c => c.split === 'eval')) {
+    for (const file of [camera.original, camera.render]) writeFileSync(path.join(work, file), file);
+  }
+  const runLocal = () => spawnSync(process.execPath, [new URL('./report.mjs', import.meta.url).pathname,
+    work, local, 'owner/repo', 'a'.repeat(40), '0', '--local'], {encoding: 'utf8'});
+  const packaged = runLocal();
+  assert.equal(packaged.status, 0, packaged.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(local, 'cameras.json'))), manifest);
+  for (const file of ['gt/00000.png', 'gt/00001.png', 'renders/00000.png', 'renders/00001.png'])
+    assert.equal(readFileSync(path.join(local, file), 'utf8'), file);
+  manifest.cameras[1].original = '../work/preview.png';
+  writeFileSync(path.join(work, 'cameras.json'), JSON.stringify(manifest));
+  assert.notEqual(runLocal().status, 0);
   assert.match(readFileSync(path.join(output, 'viewer', 'app.js'), 'utf8'), /parsePlyWasm/);
   assert.equal(readFileSync(path.join(output, 'viewer', 'wasm', 'instantgs.mjs'), 'utf8'), 'instantgs.mjs');
   assert.equal(readFileSync(path.join(output, 'viewer', 'wasm', 'instantgs.wasm'), 'utf8'), 'instantgs.wasm');

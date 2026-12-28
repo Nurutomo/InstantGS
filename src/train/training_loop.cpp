@@ -438,12 +438,24 @@ bool Trainer::ema_step(int steps, bool commit, std::string &error) {
     return true;
 }
 
-bool Trainer::run(std::string &error) {
+VkPhysicalDeviceType Trainer::device_type() const noexcept {
+    if (!context_.ready()) return VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(context_.physical_device(), &properties);
+    return properties.deviceType;
+}
+
+bool Trainer::run(std::string &error, const PostUpdate &after_update) {
     error.clear();
     if (!initialized_) return fail(error, "trainer is not initialized");
     const int start = state_.iteration > 0 ? static_cast<int>(state_.iteration) + 1 : 1;
-    for (int iteration = start; iteration < config_.iterations; ++iteration)
+    for (int iteration = start; iteration < config_.iterations; ++iteration) {
         if (!run_iteration(iteration, error)) return false;
+        if (after_update && !after_update(history_.back(), error)) {
+            if (error.empty()) error = "training post-update callback failed";
+            return false;
+        }
+    }
     if (state_.iteration == 0 && config_.iterations == 1) state_.iteration = 1;
     if (!state_.ema_opacity_logits.empty() && !ema_step(static_cast<int>(state_.iteration) - dataset_.schedule.density_plan.tail_start, true, error)) return false;
     return true;

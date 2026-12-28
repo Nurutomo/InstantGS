@@ -95,7 +95,7 @@ This is a fitted-camera CPU reference renderer, not the training renderer. Nativ
 node web/serve.mjs
 ```
 
-Open `http://127.0.0.1:8137/` and select a PLY. Loading stays in the browser; it does not upload the file. Drag to orbit, Shift/right-drag to pan, and scroll to zoom. Rendering uses WebGL2; higher-order SH display is limited. Parser and syntax tests pass; a headless Chrome/WebGL2 checkpoint-load test was not run.
+Open `http://127.0.0.1:8137/` and select a PLY. Loading stays in the browser; it does not upload the file. Click the scene to fly with WASD and drag to look, or switch to Orbit. Try Bicycle to select a camera and compare the original with the matching native render. WebGL2 does not display higher-order SH. See [local training](web/README.md#local-training) to enable the Start training button, logs and ETA.
 
 ## Source layout
 

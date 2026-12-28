@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <random>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -267,7 +269,20 @@ void test_trainer_runs_steps_and_checkpoint() {
         assert(false);
     }
     const gaussian_cloud initial = trainer.state().model;
-    assert(trainer.run(error));
+    std::vector<int> updates;
+    const auto after_update = [&](const TrainingIterationStats &record, std::string &message) {
+        assert(trainer.state().iteration == static_cast<std::uint64_t>(record.iteration));
+        assert(trainer.history().back().loss == record.loss);
+        updates.push_back(record.iteration);
+        if (record.iteration != 2) return true;
+        message = "checkpoint failed";
+        return false;
+    };
+    assert(!trainer.run(error, after_update));
+    assert(error == "checkpoint failed");
+    assert(trainer.state().iteration == 2);
+    assert(trainer.run(error, after_update));
+    assert((updates == std::vector<int>{1, 2, 3}));
     assert(trainer.history().size() == 3);
     for (const TrainingIterationStats &record : trainer.history()) {
         assert(std::isfinite(record.loss));
@@ -336,11 +351,29 @@ void test_evaluation_metrics() {
         128.0f / 255.0f, 128.0f / 255.0f), 0, metrics, error));
     assert(metrics.views == 1);
     const auto frames = root / "test" / "ours_1";
+    metadata.image_name = "a\"\\\n";
+    scene.metadata.cameras.push_back(metadata);
+    scene.metadata.eval_rows.push_back(1);
+    metadata.image_name = "train";
+    scene.metadata.cameras.push_back(metadata);
+    scene.metadata.train_rows.push_back(2);
     EvaluationMetrics exported;
     assert(evaluate_views(pipeline, model, scene, v3(0,0,0), 0, exported, error, {}, frames.string(), false));
     assert(std::filesystem::is_regular_file(frames / "renders" / "00000.png"));
     assert(std::filesystem::is_regular_file(frames / "gt" / "00000.png"));
-    assert(exported.views == 1 && exported.ssim == 0);
+    assert(exported.views == 2 && exported.ssim == 0);
+    std::ifstream input(frames / "cameras.json");
+    assert(input);
+    const std::string manifest((std::istreambuf_iterator<char>(input)), {});
+    const auto first = manifest.find(R"("name":"a\"\\\u000a")");
+    const auto second = manifest.find(R"("name":"eval")");
+    const auto train = manifest.find(R"("name":"train")");
+    assert(first < manifest.find("gt/00000.png") && manifest.find("renders/00000.png") < second);
+    assert(second < manifest.find("gt/00001.png") && manifest.find("renders/00001.png") < train);
+    assert(train != std::string::npos && manifest.find(".png", train) == std::string::npos);
+    assert(manifest.find(R"("eye":[0,0,4])") != std::string::npos);
+    assert(manifest.find(R"("forward":[0,0,-1])") != std::string::npos);
+    input.close();
     assert(std::isinf(metrics.psnr));
     assert(std::fabs(metrics.ssim - 1.0) < 1e-5);
     std::filesystem::remove_all(root, ec);

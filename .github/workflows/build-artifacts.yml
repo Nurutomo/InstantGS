@@ -45,6 +45,7 @@ jobs:
           bash web/build-wasm.sh build/wasm
           node web/test_parser.mjs
           node web/test_wasm_adapter.mjs
+          node web/test_training.mjs
           node benchmarks/test_report.mjs
           node --check web/ply-wasm.js
           node --check web/app.js
