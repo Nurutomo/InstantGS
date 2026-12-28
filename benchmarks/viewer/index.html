@@ -9,7 +9,7 @@
 </head>
 <body>
   <main class="viewer" aria-label="Interactive Bicycle Gaussian splat viewer">
-    <canvas id="scene" aria-label="Interactive Bicycle Gaussian splat scene"></canvas>
+    <canvas id="scene" data-example-url="../bicycle.ply" data-autoload-example="true" aria-label="Interactive Bicycle Gaussian splat scene"></canvas>
     <header class="topbar">
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><strong>InstantGS</strong><small>Bicycle checkpoint</small></div></div>
       <div class="actions">
@@ -35,23 +35,5 @@
     <div id="drop-overlay" class="drop-overlay" aria-hidden="true"><div><strong>Release to open</strong><span>Gaussian .ply checkpoint</span></div></div>
   </main>
   <script type="module" src="./app.js"></script>
-  <script type="module">
-    const status = document.querySelector('#status');
-    const error = document.querySelector('#error');
-    fetch('../bicycle.ply', {cache: 'no-cache'})
-      .then(response => {
-        if (!response.ok) throw new Error(`Checkpoint request failed (${response.status}).`);
-        return response.blob();
-      })
-      .then(blob => {
-        const file = new File([blob], 'bicycle.ply', {type: 'application/octet-stream'});
-        window.dispatchEvent(new CustomEvent('instantgs-load-ply', {detail: file}));
-      })
-      .catch(reason => {
-        status.hidden = false;
-        error.textContent = reason?.message || 'Could not load Bicycle checkpoint.';
-        error.hidden = false;
-      });
-  </script>
 </body>
 </html>

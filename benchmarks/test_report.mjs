@@ -12,6 +12,9 @@ try {
   const output = path.join(root, 'pages');
   mkdirSync(work);
   for (const name of ['original.png', 'splat.png']) writeFileSync(path.join(work, name), readFileSync(new URL('./assets/' + name, import.meta.url)));
+  const wasm = path.join(root, 'wasm');
+  mkdirSync(wasm);
+  for (const name of ['instantgs.mjs', 'instantgs.wasm']) writeFileSync(path.join(wasm, name), name);
   writeFileSync(path.join(work, 'model.ply'), model);
   writeFileSync(path.join(work, 'preview.png'), 'image');
   writeFileSync(path.join(work, 'bicycle.json'), JSON.stringify({scene: 'Mip-NeRF 360 Bicycle', iteration_setting: 2,
@@ -20,13 +23,14 @@ try {
     hardware: '<img src=x onerror=alert(1)>', backend: 'lavapipe'}));
   const env = {...process.env, GITHUB_SHA: 'a'.repeat(40), GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '123'};
   const result = spawnSync(process.execPath, [new URL('./report.mjs', import.meta.url).pathname,
-    work, output, 'owner/repo', 'a'.repeat(40), '123'], {env, encoding: 'utf8'});
+    work, output, 'owner/repo', 'a'.repeat(40), '123', wasm], {env, encoding: 'utf8'});
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(readFileSync(path.join(output, 'results.json'), 'utf8'));
   assert.equal(report.scene, 'Mip-NeRF 360 Bicycle');
   assert.equal(report.PSNR, 12.5);
   assert.equal(report.wall_ms, 123);
   assert.equal(report.artifacts.model, 'bicycle.ply');
+  assert.equal(report.comparison_view, '_DSC8679');
   const modelPath = path.join(output, 'bicycle.ply');
   assert.equal(parsePly(readFileSync(modelPath)).count, 54275);
   assert.equal(readFileSync(path.join(output, 'bicycle-preview.png'), 'utf8'), 'image');
@@ -42,9 +46,13 @@ try {
   assert.match(html, /<iframe[^>]+src="viewer\/index\.html"/);
   assert.match(html, /Open viewer by itself/);
   const viewer = readFileSync(path.join(output, 'viewer', 'index.html'), 'utf8');
-  assert.ok(viewer.includes("fetch('../bicycle.ply'"));
-  assert.match(viewer, /instantgs-load-ply/);
-  assert.match(readFileSync(path.join(output, 'viewer', 'app.js'), 'utf8'), /instantgs-load-ply/);
+  assert.ok(viewer.includes('data-example-url="../bicycle.ply" data-autoload-example="true"'));
+  assert.match(readFileSync(path.join(output, 'viewer', 'app.js'), 'utf8'), /parsePlyWasm/);
+  assert.equal(readFileSync(path.join(output, 'viewer', 'wasm', 'instantgs.mjs'), 'utf8'), 'instantgs.mjs');
+  assert.equal(readFileSync(path.join(output, 'viewer', 'wasm', 'instantgs.wasm'), 'utf8'), 'instantgs.wasm');
+  assert.match(readFileSync(path.join(output, 'viewer', 'ply-wasm.js'), 'utf8'), /instantgs\.mjs/);
+  assert.match(readFileSync(path.join(output, 'viewer', 'app.js'), 'utf8'), /parsePlyWasm/);
+  assert.match(readFileSync(path.join(output, 'viewer', 'index.html'), 'utf8'), /data-example-url="\.\.\/bicycle\.ply"/);
 } finally {
   rmSync(root, {recursive: true, force: true});
 }

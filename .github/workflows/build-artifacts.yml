@@ -32,6 +32,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Emscripten for WebAssembly
+        if: matrix.runner == 'ubuntu-24.04'
+        uses: mymindstorm/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021
+        with:
+          version: 4.0.9
+          actions-cache-folder: emsdk-cache
+
+      - name: Build and test WebAssembly viewer
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          bash web/build-wasm.sh build/wasm
+          node web/test_parser.mjs
+          node web/test_wasm_adapter.mjs
+          node benchmarks/test_report.mjs
+          node --check web/ply-wasm.js
+          node --check web/app.js
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |

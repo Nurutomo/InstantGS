@@ -9,7 +9,7 @@
 </head>
 <body>
   <main class="viewer" aria-label="Gaussian splat viewer">
-    <canvas id="scene" aria-label="Interactive Gaussian splat scene"></canvas>
+    <canvas id="scene" data-example-url="./example/bicycle.ply" aria-label="Interactive Gaussian splat scene"></canvas>
     <header class="topbar">
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><strong>Splatfield</strong><small>Gaussian viewer</small></div></div>
       <div class="actions">
@@ -24,6 +24,7 @@
       <p>Open a Gaussian checkpoint or drop a <code>.ply</code> anywhere on the canvas.</p>
       <div class="drop-glyph" aria-hidden="true"><span>PLY</span><i></i><i></i><i></i></div>
       <button id="choose-button" class="choose-button" type="button">Choose checkpoint <span aria-hidden="true">↗</span></button>
+      <button id="example-button" class="choose-button" type="button">Try Bicycle example</button>
       <p class="gesture-note">Drag to orbit <b>·</b> Shift/right-drag to pan <b>·</b> Scroll to zoom</p>
     </section>
     <aside id="error" class="error" role="alert" hidden></aside>

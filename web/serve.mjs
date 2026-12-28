@@ -1,4 +1,4 @@
-// Dependency-free static server for the viewer, limited to this directory.
+// Dependency-free static server for viewer files plus one fixed Bicycle example alias.
 // Usage: node web/serve.mjs [port]   (default 8137)
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
@@ -16,6 +16,7 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.ply': 'application/octet-stream',
+  '.wasm': 'application/wasm',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.md': 'text/markdown; charset=utf-8',
@@ -29,9 +30,10 @@ async function resolveFile(urlPath) {
     return null; // malformed percent-encoding
   }
   if (pathname.includes('\0')) return null;
-  const target = resolve(ROOT, '.' + pathname);
+  const example = pathname === '/example/bicycle.ply';
+  const target = resolve(ROOT, example ? '../benchmarks/assets/model.ply' : '.' + pathname);
   // Keep the resolved path inside ROOT (handles ../, absolute paths, symlinked spellings).
-  if (target !== ROOT.slice(0, -1) && !target.startsWith(ROOT.endsWith(sep) ? ROOT : ROOT + sep)) return null;
+  if (!example && target !== ROOT.slice(0, -1) && !target.startsWith(ROOT.endsWith(sep) ? ROOT : ROOT + sep)) return null;
   try {
     const info = await stat(target);
     if (info.isDirectory()) return resolveFile(urlPath.replace(/\/?$/, '/') + 'index.html');

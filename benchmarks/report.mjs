@@ -2,7 +2,9 @@ import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync
 import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 
-const [source, output, repo, commit, run] = process.argv.slice(2);
+const [source, output, repo, commit, run, wasmSource = new URL('../web/wasm/', import.meta.url).pathname] = process.argv.slice(2);
+assert.match(wasmSource, /^[\w./-]+$/);
+for (const file of ['instantgs.mjs', 'instantgs.wasm']) assert(existsSync(`${wasmSource}/${file}`), `Missing WASM asset: ${file}`);
 assert.match(repo, /^[\w.-]+\/[\w.-]+$/);
 assert.match(commit, /^[0-9a-f]{40}$/);
 assert.match(run, /^\d+$/);
@@ -32,9 +34,11 @@ for (const image of ['original.png', 'splat.png']) {
   copyFileSync(`${source}/${image}`, `${output}/${image}`);
 }
 mkdirSync(`${output}/viewer`, {recursive: true});
-copyFileSync(`${source}/${data.model}`, `${output}/viewer/viewer.ply`);
-for (const file of ['app.js', 'math.js', 'ply.js', 'style.css'])
+for (const file of ['app.js', 'math.js', 'ply.js', 'ply-wasm.js', 'style.css'])
   copyFileSync(new URL(`../web/${file}`, import.meta.url), `${output}/viewer/${file}`);
+mkdirSync(`${output}/viewer/wasm`, {recursive: true});
+for (const file of ['instantgs.mjs', 'instantgs.wasm'])
+  copyFileSync(`${wasmSource}/${file}`, `${output}/viewer/wasm/${file}`);
 copyFileSync(new URL('./viewer/index.html', import.meta.url), `${output}/viewer/index.html`);
 assert.match(data.comparison_view, /^[\w.-]+$/);
 assert(Number.isSafeInteger(data.comparison_width) && data.comparison_width > 0);

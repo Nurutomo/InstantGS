@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.16)
 project(InstantGS VERSION 1.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(EMSCRIPTEN)
+  add_executable(instantgs_ply_wasm src/render/common.cpp src/render/ply.cpp src/web/ply_wasm.cpp)
+  target_include_directories(instantgs_ply_wasm PRIVATE src)
+  target_compile_definitions(instantgs_ply_wasm PRIVATE INSTANTGS_WASM=1)
+  target_compile_options(instantgs_ply_wasm PRIVATE -fexceptions)
+  target_link_options(instantgs_ply_wasm PRIVATE
+    -fexceptions --no-entry -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,node
+    -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=1 "-sEXPORTED_FUNCTIONS=['_malloc','_free','_igs_parse_ply']"
+  )
+  set_target_properties(instantgs_ply_wasm PROPERTIES
+    OUTPUT_NAME instantgs SUFFIX .mjs RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/wasm")
+  return()
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -1,4 +1,5 @@
 import { parsePly } from './ply.js';
+import { parsePlyWasm } from './ply-wasm.js';
 import { gaussianCovariance, projectGaussian, makeCameraBasis } from './math.js';
 
 const canvas = document.querySelector('#scene');
@@ -223,7 +224,7 @@ function startViewer() {
     const generation = ++loadGeneration;
     clearError();
     try {
-      const parsed = parsePly(await file.arrayBuffer());
+      const parsed = await parsePlyWasm(await file.arrayBuffer());
       if (generation !== loadGeneration) return;
       model.data = parsed;
       model.target = parsed.bounds.center.slice();
@@ -245,6 +246,18 @@ function startViewer() {
   });
   window.addEventListener('instantgs-load-ply', event => loadFile(event.detail));
   document.querySelector('#choose-button').addEventListener('click', () => input.click());
+  const exampleButton = document.querySelector('#example-button');
+  if (exampleButton) exampleButton.addEventListener('click', () => loadExample());
+  function loadExample() {
+    const generation = ++loadGeneration;
+    const url = canvas.dataset.exampleUrl;
+    if (!url) { showError('Bicycle example is not configured for this viewer.'); return; }
+    fetch(new URL(url, document.baseURI), {cache: 'no-cache'})
+      .then(response => { if (!response.ok) throw new Error(`Bicycle example request failed (${response.status}).`); return response.blob(); })
+      .then(blob => { if (generation === loadGeneration) loadFile(new File([blob], 'bicycle.ply')); })
+      .catch(err => { if (generation === loadGeneration) showError(err?.message || 'Could not load Bicycle example.'); });
+  }
+  if (canvas.dataset.autoloadExample === 'true') loadExample();
   document.querySelector('#reset-button').addEventListener('click', () => {
     model.yaw = 0; model.pitch = 0;
     model.target = model.data ? model.data.bounds.center.slice() : [0, 0, 0];
