@@ -132,6 +132,18 @@ const near = (actual, expected, eps = 1e-5) =>
   assert.throws(() => parsePly(makeTestPly({ omit: PLY_REQUIRED_PROPERTIES })), /x, y, z/);
 }
 
+// XYZ / RGB point clouds are previews, not incomplete Gaussian checkpoints.
+{
+  const header = 'ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\n';
+  const xyz = Buffer.concat([Buffer.from(header + 'end_header\n'), Buffer.alloc(12)]);
+  const points = parsePly(xyz);
+  assert.equal(points.pointCloud, true);
+  assert.ok(points.scales[0] > 0);
+  const rgb = Buffer.concat([Buffer.from(header + 'property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n'), Buffer.alloc(12), Buffer.from([255, 0, 128])]);
+  near(parsePly(rgb).colors[2], 128 / 255);
+  assert.throws(() => parsePly(rgb.subarray(0, -1)), /truncated/);
+}
+
 // --- Wrong format and truncated data give clear errors ---
 {
   assert.throws(() => parsePly(makeTestPly({ format: 'ascii 1.0' })), /binary_little_endian/i);

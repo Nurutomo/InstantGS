@@ -231,7 +231,7 @@ function startViewer() {
       model.distance = fitDistance(model.radius);
       model.yaw = 0; model.pitch = 0;
       model.count = 0; model.dirty = true;
-      countLabel.textContent = `${parsed.count.toLocaleString()} splats`;
+      countLabel.textContent = `${parsed.count.toLocaleString()} ${parsed.pointCloud ? 'points' : 'splats'}`;
       requestDraw();
       fileName.textContent = file.name; status.hidden = true;
     } catch (err) {

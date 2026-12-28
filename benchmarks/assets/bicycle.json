@@ -13,5 +13,8 @@
   "source_commit": "0e2065355e69c47a93475ed0d4bfe40f645c39d0",
   "model": "model.ply",
   "preview": "preview.png",
+  "comparison_view": "_DSC8679",
+  "comparison_width": 618,
+  "comparison_height": 411,
   "license_note": "Derived checkpoint from the public Mip-NeRF 360 Bicycle scene; source images are not redistributed."
 }

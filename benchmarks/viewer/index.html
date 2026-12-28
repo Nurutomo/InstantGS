@@ -36,10 +36,9 @@
   </main>
   <script type="module" src="./app.js"></script>
   <script type="module">
-    const input = document.querySelector('#file-input');
     const status = document.querySelector('#status');
     const error = document.querySelector('#error');
-    fetch('../bicycle.ply')
+    fetch('../bicycle.ply', {cache: 'no-cache'})
       .then(response => {
         if (!response.ok) throw new Error(`Checkpoint request failed (${response.status}).`);
         return response.blob();

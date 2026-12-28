@@ -74,7 +74,7 @@ function parseHeader(bytes) {
       }
       if (tok.length !== 3) throw new Error(`Malformed PLY header at line ${lineNo}: "${line}".`);
       const type = tok[1];
-      if (!(type in TYPE_SIZES)) {
+      if (!(Object.hasOwn(TYPE_SIZES, type))) {
         throw new Error(`Unsupported PLY property type "${type}" for "${tok[2]}".`);
       }
       if (current.properties.some((p) => p.name === tok[2])) {
@@ -111,9 +111,9 @@ function quatNormalize(out, o, w, x, y, z) {
 }
 
 /**
- * Parse an unquantized Gaussian-splat PLY checkpoint.
+ * Parse Gaussian checkpoints or plain XYZ point clouds.
  * @param {ArrayBuffer|Uint8Array|DataView} input
- * @returns {{count:number, positions:Float32Array, colors:Float32Array,
+ * @returns {{count:number, pointCloud:boolean, positions:Float32Array, colors:Float32Array,
  *            scales:Float32Array, opacities:Float32Array, rotations:Float32Array,
  *            bounds:{min:number[], max:number[], center:number[], radius:number}}}
  */
@@ -150,13 +150,22 @@ export function parsePly(input) {
     }
   }
 
-  const missing = PLY_REQUIRED_PROPERTIES.filter((name) => !byName.has(name));
+  // Never fill in missing attributes on a partial Gaussian checkpoint.
+  const pointCloud = !vertex.properties.some(p => /^(f_dc_|f_rest_|opacity$|scale_|rot_)/.test(p.name));
+  const required = pointCloud ? ['x', 'y', 'z'] : PLY_REQUIRED_PROPERTIES;
+  if (pointCloud && vertex.properties.some(p => !['x', 'y', 'z', 'red', 'green', 'blue'].includes(p.name))) {
+    throw new Error('Unsupported PLY point-cloud vertex property.');
+  }
+  if (pointCloud && vertex.properties.some(p => ['red', 'green', 'blue'].includes(p.name) && p.type !== 'uchar' && p.type !== 'uint8')) {
+    throw new Error('PLY point-cloud RGB properties must be unsigned bytes.');
+  }
+  const missing = required.filter(name => !byName.has(name));
   if (missing.length) {
     throw new Error(
       `Missing required PLY vertex propert${missing.length === 1 ? 'y' : 'ies'}: ${missing.join(', ')}.`
     );
   }
-  for (const name of PLY_REQUIRED_PROPERTIES) {
+  for (const name of required) {
     if (!isFloatType(byName.get(name).type)) {
       throw new Error(`PLY vertex property "${name}" must be float, got "${byName.get(name).type}".`);
     }
@@ -182,7 +191,7 @@ export function parsePly(input) {
 
   // Read every required property. All are float; guard against NaN/Inf where it would poison bounds/covariance.
   const off = {};
-  for (const name of PLY_REQUIRED_PROPERTIES) off[name] = byName.get(name).offset;
+  for (const name of required) off[name] = byName.get(name).offset;
   const ox = off.x, oy = off.y, oz = off.z;
   const ofdc0 = off.f_dc_0, ofdc1 = off.f_dc_1, ofdc2 = off.f_dc_2;
   const oopacity = off.opacity;
@@ -194,6 +203,8 @@ export function parsePly(input) {
     return value;
   };
 
+  const rgb = ['red', 'green', 'blue'].map(name => byName.get(name));
+  const hasRgb = rgb.every(p => p?.type === 'uchar' || p?.type === 'uint8');
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < count; i++) {
@@ -204,6 +215,12 @@ export function parsePly(input) {
     if (x < min[0]) min[0] = x; if (x > max[0]) max[0] = x;
     if (y < min[1]) min[1] = y; if (y > max[1]) max[1] = y;
     if (z < min[2]) min[2] = z; if (z > max[2]) max[2] = z;
+    if (pointCloud) {
+      for (let c = 0; c < 3; c++) colors[p3 + c] = hasRgb ? view.getUint8(base + rgb[c].offset) / 255 : 0.8;
+      opacities[i] = 1;
+      rotations[p4] = 1;
+      continue;
+    }
     colors[p3] = clamp(0.5 + SH_C0 * read(base, ofdc0, 'f_dc_0'), 0, 1);
     colors[p3 + 1] = clamp(0.5 + SH_C0 * read(base, ofdc1, 'f_dc_1'), 0, 1);
     colors[p3 + 2] = clamp(0.5 + SH_C0 * read(base, ofdc2, 'f_dc_2'), 0, 1);
@@ -235,8 +252,9 @@ export function parsePly(input) {
   }
   if (!(radius > 1e-6)) radius = 1;
 
+  if (pointCloud) scales.fill(radius / 300);
   return {
-    count, positions, colors, scales, opacities, rotations,
+    count, pointCloud, positions, colors, scales, opacities, rotations,
     bounds: { min, max, center, radius },
   };
 }
