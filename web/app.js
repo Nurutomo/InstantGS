@@ -243,6 +243,7 @@ function startViewer() {
     input.value = '';
     loadFile(file);
   });
+  window.addEventListener('instantgs-load-ply', event => loadFile(event.detail));
   document.querySelector('#choose-button').addEventListener('click', () => input.click());
   document.querySelector('#reset-button').addEventListener('click', () => {
     model.yaw = 0; model.pitch = 0;

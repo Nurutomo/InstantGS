@@ -28,6 +28,14 @@ try {
   const html = readFileSync(path.join(output, 'index.html'), 'utf8');
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(html, /<img src=x onerror=/);
+  assert.match(html, /<iframe[^>]+src="viewer\/index\.html"/);
+  assert.match(html, /viewer\/index\.html/);
+  assert.match(html, /Open viewer by itself/);
+  assert.equal(readFileSync(path.join(output, 'bicycle.ply'), 'utf8'), 'ply\n');
+  assert.match(readFileSync(path.join(output, 'viewer', 'index.html'), 'utf8'), /fetch\('\.\.\/bicycle\.ply'\)/);
+  assert.match(readFileSync(path.join(output, 'viewer', 'index.html'), 'utf8'), /instantgs-load-ply/);
+  const viewerApp = readFileSync(path.join(output, 'viewer', 'app.js'), 'utf8');
+  assert.match(viewerApp, /instantgs-load-ply/);
 } finally {
   rmSync(root, {recursive: true, force: true});
 }
