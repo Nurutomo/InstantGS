@@ -26,7 +26,21 @@ For portable CPU renderer/core tests only, configure with `-DINSTANTGS_BUILD_VUL
 
 ## CI build artifacts
 
-`.github/workflows/build-artifacts.yml` declares native Linux, macOS and Windows jobs for x86-64 and ARM64. Unix outputs use a tar archive to retain executable permissions; Windows packages include the Vulkan loader DLL. The workflow requires Vulkan support. Hosted platform jobs and their artifacts have **not** been verified in this environment; they are not installers.
+`.github/workflows/build-artifacts.yml` builds for Linux and Windows on x86-64 and ARM64, and for macOS on Apple Silicon (ARM64) only. Unix outputs use a tar archive to retain executable permissions; Windows packages include the Vulkan loader DLL. The workflow requires Vulkan support. Hosted platform jobs and their artifacts have **not** been verified in this environment; they are not installers.
+
+### Ubuntu x86-64 microbenchmark
+
+The Ubuntu 24.04 x86-64 job runs `bash benchmarks/run.sh smoke/instantgs build/pages` on the unpacked CLI. Main-branch builds publish the report and raw JSON to [GitHub Pages](https://nurutomo.github.io/InstantGS/). Pull requests do not deploy.
+
+Baseline from [build 52126554159](https://github.com/Nurutomo/InstantGS/actions/runs/52126554159), measured locally in Ubuntu 24.04 with Mesa lavapipe 25.2.8 and two worker threads:
+
+| Iteration setting | Median wall time | PSNR (dB) | SSIM |
+|---:|---:|---:|---:|
+| 10 | 243 ms | 4.953 | 0.1461 |
+| 50 | 418 ms | 12.026 | 0.7367 |
+| 100 | 597 ms | 13.918 | 0.8318 |
+
+Each row uses three fresh processes after one warm-up. Time includes startup, training, checkpoint writes and evaluation. The synthetic fixture has four initial Gaussians and three solid-color 32×32 views (two training, one held out). These results do not measure physical GPU throughput or real-scene quality.
 
 ## Training
 

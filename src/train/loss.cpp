@@ -34,7 +34,7 @@ float target_value(const std::vector<float> &image, int c, int y, int x,
     return image[index(c, y, x, width, height)];
 }
 
-constexpr float window_weight(int y_offset, int x_offset) {
+inline float window_weight(int y_offset, int x_offset) {
     // Training taps from instantgs/training/loss.cu, not the 11x11 evaluation filter.
     constexpr float taps[] = {0.384397341753f, 0.307801329123f};
     return taps[std::abs(y_offset)] * taps[std::abs(x_offset)];

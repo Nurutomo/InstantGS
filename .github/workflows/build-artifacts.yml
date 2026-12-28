@@ -22,8 +22,6 @@ jobs:
             arch: arm64
           - runner: macos-15
             arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
           - runner: windows-2022
             arch: x86_64
             msvc: x64
@@ -105,3 +103,31 @@ jobs:
           path: artifact/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Benchmark packaged Ubuntu x86-64 CLI
+        if: matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: bash benchmarks/run.sh smoke/instantgs build/pages
+
+      - uses: actions/upload-pages-artifact@v3
+        if: matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: build/pages
+
+  pages:
+    needs: build
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy benchmark
+        id: deployment
+        uses: actions/deploy-pages@v4
