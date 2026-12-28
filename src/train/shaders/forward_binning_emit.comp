@@ -1,10 +1,11 @@
 #version 450
-// Stable binary radix sort of emitted IDs. IDs already encode far-to-near depth order.
+// Unique IDs already encode far-to-near depth order.
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Tiles { uint words[]; };
 layout(std430,binding=1) buffer Scratch { uint temp[]; };
 layout(push_constant) uniform Info { uint count, cols, rows, width, height, emit; } info;
 shared uint scan[128];
+shared uint ids[1024];
 void main() {
     uint tile = gl_WorkGroupID.y * info.cols + gl_WorkGroupID.x;
     uint n = words[3u*tile+1u];
@@ -12,6 +13,28 @@ void main() {
     uint base = words[3u*tile];
     uint offset = 3u*info.cols*info.rows + base;
     uint lane = gl_LocalInvocationIndex;
+    // One lane owns both ends of each bitonic compare-exchange. Keep the
+    // whole tile in workgroup memory; only oversized tiles need global radix passes.
+    if (n <= 1024u) {
+        uint size = 2u << uint(findMSB(n - 1u));
+        for (uint i = lane; i < size; i += 128u)
+            ids[i] = i < n ? words[offset+i] : 0xffffffffu;
+        barrier();
+        for (uint span = 2u; span <= size; span <<= 1u) {
+            for (uint gap = span / 2u; gap > 0u; gap >>= 1u) {
+                for (uint pair = lane; pair < size / 2u; pair += 128u) {
+                    uint i = pair + (pair & ~(gap - 1u));
+                    uint a = ids[i], b = ids[i + gap];
+                    bool ascending = (i & span) == 0u;
+                    ids[i] = ascending ? min(a, b) : max(a, b);
+                    ids[i + gap] = ascending ? max(a, b) : min(a, b);
+                }
+                barrier();
+            }
+        }
+        for (uint i = lane; i < n; i += 128u) words[offset+i] = ids[i];
+        return;
+    }
     uint bits = uint(findMSB(info.count-1u)+1);
     for (uint bit=0u; bit<bits; ++bit) {
         bool even = (bit & 1u) == 0u;

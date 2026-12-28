@@ -100,19 +100,23 @@ void check_tile_bins(instantgs::VulkanForwardPipeline &pipeline) {
         }
         pipeline.compact_box_mult = 1.0f;
     }
-    cloud.items.resize(270, cloud.items[0]);
     instantgs::VulkanForwardRetainedState state;
     std::vector<float> rgb;
-    assert(pipeline.render_float_retained(cloud, cam, 0, rgb, state, error));
-    bool large = false;
-    for (unsigned t = 0; t < state.tile_index_offset; t += 3) {
-        const auto start = state.tile_index_offset + state.tile_words[t];
-        const auto count = state.tile_words[t + 1];
-        large |= count > 256;
-        for (unsigned i = 1; i < count; ++i)
-            assert(state.tile_words[start + i - 1] < state.tile_words[start + i]);
+    const auto repeated = cloud.items.front();
+    for (unsigned size : {127u, 128u, 129u, 270u, 1024u, 1025u}) {
+        cloud.items.assign(size, repeated);
+        assert(pipeline.render_float_retained(cloud, cam, 0, rgb, state, error));
+        bool populated = false;
+        for (unsigned t = 0; t < state.tile_index_offset; t += 3) {
+            const auto start = state.tile_index_offset + state.tile_words[t];
+            const auto count = state.tile_words[t + 1];
+            if (!count) continue;
+            populated = true;
+            assert(count == size);
+            for (unsigned i = 0; i < count; ++i) assert(state.tile_words[start + i] == i);
+        }
+        assert(populated);
     }
-    assert(large);
     cloud.items.resize(1);
     cloud.items[0].scale = v3(0.35f, 0.35f, 0.35f);
     assert(pipeline.render_float_retained(cloud, cam, 0, rgb, state, error));
