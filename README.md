@@ -30,9 +30,17 @@ For portable CPU renderer/core tests only, configure with `-DINSTANTGS_BUILD_VUL
 
 ### Ubuntu x86-64 microbenchmark
 
-The Ubuntu 24.04 x86-64 job runs `bash benchmarks/run.sh smoke/instantgs build/pages` on the unpacked CLI. Main-branch builds publish the report and raw JSON to [GitHub Pages](https://nurutomo.github.io/InstantGS/). Pull requests do not deploy.
+The Ubuntu 24.04 x86-64 job packages the committed Bicycle PLY, preview and measured metadata from `benchmarks/assets/` into the Pages report. Main-branch builds publish these alongside raw JSON to [GitHub Pages](https://nurutomo.github.io/InstantGS/); pull requests do not deploy. To repeat training on an extracted Mip-NeRF 360 Bicycle scene, use `bash benchmarks/run-bicycle.sh build/instantgs DATASET_ROOT OUTPUT_DIR ITERATIONS` (requires the scene's `images_8/` and `sparse/0/` files).
 
-Baseline from [build 52126554159](https://github.com/Nurutomo/InstantGS/actions/runs/52126554159), measured locally in Ubuntu 24.04 with Mesa lavapipe 25.2.8 and two worker threads:
+Current measured example result, from `benchmarks/assets/bicycle.json`, measured locally on Ubuntu 20.04 with Mesa lavapipe 21.2.6 and two worker threads. This result file records trainer source commit `0e2065355e69c47a93475ed0d4bfe40f645c39d0`; it was measured locally and is not attributed to a GitHub Actions benchmark run:
+
+| Scene | Iteration setting (updates) | Wall time | Gaussians | Held-out PSNR | Held-out SSIM |
+|---|---:|---:|---:|---:|---:|
+| Mip-NeRF 360 Bicycle, `images_8` | 4 (3 updates) | 473.7 s | 54,275 | 16.238 dB | 0.2916 |
+
+The checkpoint and 640×426 CPU-reference preview are in `benchmarks/assets/`; this remains a very short, visibly undertrained demo, not a convergence or quality claim. Runtime uses software Vulkan on the available Xeon E5-2697 v3 runner and is not representative of a physical GPU. Source images are not redistributed; the small derived PLY is checked in for direct viewing.
+
+The earlier synthetic smoke from [build 52126554159](https://github.com/Nurutomo/InstantGS/actions/runs/52126554159) remains a separate microbenchmark; it measures a tiny test fixture only, not Bicycle or real-scene quality:
 
 | Iteration setting | Median wall time | PSNR (dB) | SSIM |
 |---:|---:|---:|---:|

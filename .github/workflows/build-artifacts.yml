@@ -104,9 +104,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Benchmark packaged Ubuntu x86-64 CLI
+      - name: Package Bicycle checkpoint report
         if: matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: bash benchmarks/run.sh smoke/instantgs build/pages
+        run: |
+          node benchmarks/report.mjs benchmarks/assets build/pages "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID"
 
       - uses: actions/upload-pages-artifact@v3
         if: matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

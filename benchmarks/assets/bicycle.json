@@ -1,0 +1,17 @@
+{
+  "scene": "Mip-NeRF 360 Bicycle",
+  "image_level": "images_8",
+  "iteration_setting": 4,
+  "updates_completed": 3,
+  "held_out_views": 25,
+  "gaussian_count": 54275,
+  "wall_ms": 473650,
+  "PSNR": 16.237559,
+  "SSIM": 0.291556,
+  "hardware": "Ubuntu 20.04 x86-64; Intel Xeon E5-2697 v3 @ 2.60 GHz; LP_NUM_THREADS=2",
+  "backend": "Mesa lavapipe 21.2.6",
+  "source_commit": "0e2065355e69c47a93475ed0d4bfe40f645c39d0",
+  "model": "model.ply",
+  "preview": "preview.png",
+  "license_note": "Derived checkpoint from the public Mip-NeRF 360 Bicycle scene; source images are not redistributed."
+}

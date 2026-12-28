@@ -1,36 +1,38 @@
-import {readFileSync, mkdirSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 
-const [work, binary, output, mesa] = process.argv.slice(2);
-const {GITHUB_SHA: commit, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: run} = process.env;
-assert.match(commit, /^[0-9a-f]{40}$/);
+const [source, output, repo, commit, run] = process.argv.slice(2);
 assert.match(repo, /^[\w.-]+\/[\w.-]+$/);
+assert.match(commit, /^[0-9a-f]{40}$/);
 assert.match(run, /^\d+$/);
-assert.match(mesa, /^[\w.+:~-]+$/);
-const times = readFileSync(`${work}/times`, 'utf8').trim().split('\n');
-assert.equal(times.length, 12);
-const results = [10,50,100].map(iterations => {
-  const samples = [];
-  for (let i = 0; i <= 3; ++i) {
-    const [n, index, ms] = times.shift().split(' ').map(Number);
-    assert(n === iterations && index === i && Number.isSafeInteger(ms) && ms > 0);
-    const {PSNR, SSIM} = JSON.parse(readFileSync(`${work}/${n}-${i}/results.json`))[`ours_${n}`];
-    assert(Number.isFinite(PSNR) && Number.isFinite(SSIM));
-    if (i) samples.push({ms, PSNR, SSIM});
-  }
-  const median = key => samples.map(s => s[key]).sort((a,b) => a-b)[1];
-  return {iterations, samples, ms:median('ms'), PSNR:median('PSNR'), SSIM:median('SSIM')};
-});
-const sha256 = createHash('sha256').update(readFileSync(binary)).digest('hex');
+const data = JSON.parse(readFileSync(`${source}/bicycle.json`, 'utf8'));
+assert.equal(data.scene, 'Mip-NeRF 360 Bicycle');
+assert(Number.isSafeInteger(data.iteration_setting) && data.iteration_setting >= 2);
+assert(Number.isSafeInteger(data.updates_completed) && data.updates_completed === data.iteration_setting - 1);
+assert(Number.isSafeInteger(data.wall_ms) && data.wall_ms > 0);
+assert(Number.isFinite(data.PSNR) && Number.isFinite(data.SSIM));
+assert(Number.isSafeInteger(data.gaussian_count) && data.gaussian_count > 0);
+assert.match(data.source_commit, /^[0-9a-f]{40}$/);
+assert.match(data.model, /^[\w.-]+\.ply$/);
+assert.match(data.preview, /^[\w.-]+\.png$/);
+assert(existsSync(`${source}/${data.model}`) && existsSync(`${source}/${data.preview}`));
+const sha256 = createHash('sha256').update(readFileSync(`${source}/${data.model}`)).digest('hex');
+const escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[character]);
+const hardware = escapeHtml(data.hardware);
+const backend = escapeHtml(data.backend);
 const url = `https://github.com/${repo}`;
-const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>InstantGS benchmark</title>
-<style>body{margin:8vh auto;padding:0 16px;max-width:760px;font:16px/1.6 system-ui;background:#101d24;color:#e4efed}a,small{color:#8fe3c2}h1{font-size:clamp(30px,6vw,52px);line-height:1.1;letter-spacing:-.04em;margin:.45em 0}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:32px 0}td,th{text-align:right;padding:12px 2px;border-bottom:1px solid #39505c}th{color:#8fe3c2;font-size:14px}td:first-child,th:first-child{text-align:left}p{color:#bfd0d8}code{overflow-wrap:anywhere}</style>
-<main><small>INSTANTGS &nbsp; / &nbsp; UBUNTU 24.04 · x86-64</small><h1>Training microbenchmark</h1>
-<p>Vulkan on CPU using Mesa lavapipe ${mesa}, two worker threads. Synthetic COLMAP scene: four starting Gaussians, two training views and one held-out view, all 32 × 32 pixels.</p>
-<table><thead><tr><th>Iterations</th><th>Time (ms)</th><th>PSNR (dB)</th><th>SSIM</th></tr></thead><tbody>${results.map(r=>`<tr><td>${r.iterations}</td><td>${r.ms}</td><td>${r.PSNR.toFixed(3)}</td><td>${r.SSIM.toFixed(4)}</td></tr>`).join('')}</tbody></table>
-<h2>How to read these numbers</h2><p>Each row shows medians of three fresh processes after one warm-up. Wall time includes startup, scene loading, training, checkpoint writes and evaluation. The iteration setting includes the final checkpoint; updates run from 1 through N−1. This small test does not measure physical GPU performance or real-scene quality.</p>
-<p><a href="${url}/actions/runs/${run}">Source build</a> · <a href="${url}/commit/${commit}">${commit.slice(0,7)}</a> · <a href="results.json">Raw measurements</a></p></main></html>`;
-mkdirSync(output,{recursive:true});
-writeFileSync(`${output}/results.json`, JSON.stringify({repo,commit,run,sha256,mesa,results},null,2)+'\n');
-writeFileSync(`${output}/index.html`,html);
+mkdirSync(output, {recursive: true});
+copyFileSync(`${source}/${data.model}`, `${output}/bicycle.ply`);
+copyFileSync(`${source}/${data.preview}`, `${output}/bicycle-preview.png`);
+const report = {repo, commit, run, scene: data.scene, iteration_setting: data.iteration_setting,
+  updates_completed: data.updates_completed,
+  wall_ms: data.wall_ms, PSNR: data.PSNR, SSIM: data.SSIM, gaussian_count: data.gaussian_count,
+  source_commit: data.source_commit, hardware: data.hardware, backend: data.backend, sha256,
+  artifacts: {model: 'bicycle.ply', preview: 'bicycle-preview.png'}};
+const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="A Mip-NeRF 360 Bicycle training result with checkpoint download, quality metrics, and lavapipe runtime."><title>Bicycle benchmark</title>
+<style>:root{color-scheme:dark;--bg:#101714;--panel:#19221d;--text:#e4eee5;--muted:#aebbb0;--accent:#b8f278;--line:#344238}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,sans-serif}main{max-width:920px;margin:0 auto;padding:56px 16px 64px}.eyebrow{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}h1{font-size:clamp(38px,8vw,76px);line-height:1.02;letter-spacing:-.055em;margin:12px 0 18px}p{color:var(--muted);max-width:68ch}.scene{width:100%;height:auto;border-radius:10px;border:1px solid var(--line);background:#090c0a;display:block;margin:28px 0}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:24px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}.metric b{display:block;font-size:clamp(20px,4vw,32px);font-variant-numeric:tabular-nums}.metric span{color:var(--muted);font-size:12px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin:24px 0 38px}a.button{padding:11px 16px;background:var(--accent);color:#172014;text-decoration:none;font-weight:700;border-radius:5px}a.secondary{border:1px solid var(--line);background:transparent;color:var(--text)}section{border-top:1px solid var(--line);padding-top:22px;margin-top:28px}code{overflow-wrap:anywhere;color:var(--accent)}small{color:var(--muted)}@media(max-width:600px){main{padding-top:36px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}</style></head><body><main><div class="eyebrow">InstantGS / Real scene</div><h1>Mip-NeRF 360<br>Bicycle</h1><p>Checkpoint trained from the Bicycle scene's COLMAP point cloud and held-out cameras. The PLY is downloadable and can be opened in the project’s local WebGL2 viewer.</p><img class="scene" src="bicycle-preview.png" width="640" height="426" alt="CPU reference render of the trained Bicycle Gaussian checkpoint"><div class="metrics"><div class="metric"><b>${data.iteration_setting}</b><span>iteration setting · ${data.updates_completed} updates</span></div><div class="metric"><b>${(data.wall_ms/1000).toFixed(1)} s</b><span>wall time</span></div><div class="metric"><b>${data.PSNR.toFixed(3)}</b><span>held-out PSNR · dB</span></div><div class="metric"><b>${data.SSIM.toFixed(4)}</b><span>held-out SSIM</span></div></div><p>Model contains ${data.gaussian_count.toLocaleString('en-US')} Gaussians. Timing is one measured run on ${hardware} using ${backend}; lavapipe is software Vulkan, not a physical-GPU performance result. Only the iteration count shown was run, so this is a short-run demo checkpoint, not a converged quality result.</p><div class="actions"><a class="button" href="bicycle.ply" download>Download PLY checkpoint</a><a class="button secondary" href="results.json">Raw result JSON</a></div><section><h2>Method and provenance</h2><p>Dataset: Mip-NeRF 360 Bicycle, <code>images_8</code> training and deterministic held-out split, 54,275 initial COLMAP points. PSNR and SSIM are averaged over 25 held-out views. The trained PLY is ${ (readFileSync(`${source}/${data.model}`).length/1048576).toFixed(2)} MiB (SHA-256 <code>${sha256}</code>).</p><p>Trainer source ${data.source_commit} · workflow commit ${commit.slice(0,7)} · <a href="${url}/actions/runs/${run}">Actions run</a> · <a href="${url}/commit/${commit}">source revision</a>.</p><small>Render preview uses the native CPU reference renderer and a fitted camera; it is not a held-out training view.</small></section></main></body></html>`;
+writeFileSync(`${output}/results.json`, JSON.stringify({...report, preview_width: 640, preview_height: 426}, null, 2) + '\n');
+writeFileSync(`${output}/index.html`, html);
