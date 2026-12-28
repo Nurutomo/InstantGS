@@ -6,6 +6,7 @@ struct GaussianProjection {
     vec4 mean_conic_a_b;
     vec4 conic_c_depth_radius_opacity;
     vec4 color_visible;
+    vec4 opacity_factor; // Match the projection output stride without host repacking.
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer Projected {
