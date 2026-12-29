@@ -1,5 +1,6 @@
 #pragma once
 #include "train/schedule.hpp"
+#include "train/backend.hpp"
 #include <string>
 #include <vector>
 namespace instantgs {
@@ -8,6 +9,7 @@ std::vector<BenchmarkScene> benchmark_scenes(bool quality);
 struct SceneRun {
     std::string root, images="images", init_ply, lpips_weights, model_path="output/run";
     ScheduleOptions options;
+    Backend backend = Backend::Default;
     int resume_iteration=0;
     int override_iterations=0;
     float compact=1;

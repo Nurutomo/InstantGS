@@ -1,6 +1,7 @@
 #ifndef INSTANTGS_TRAIN_VULKAN_CONTEXT_HPP
 #define INSTANTGS_TRAIN_VULKAN_CONTEXT_HPP
 
+#include "backend.hpp"
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -8,6 +9,12 @@
 #include <vector>
 
 namespace instantgs {
+
+inline int device_priority(Backend backend, VkPhysicalDeviceType type) {
+    return backend == Backend::Vulkan && type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 0;
+}
+
+bool matches_backend(Backend backend, VkPhysicalDeviceType type, std::string name);
 
 class VulkanContext {
 public:
@@ -18,10 +25,12 @@ public:
     VulkanContext(VulkanContext &&other) noexcept;
     VulkanContext &operator=(VulkanContext &&other) noexcept;
 
-    // Create the first physical device with a compute-capable queue.
-    bool initialize(std::string &error);
+    bool initialize(std::string &error, Backend backend = Backend::Default);
     void reset() noexcept;
 
+    // Synchronous queue submission and completion time, not GPU timestamps.
+    double submit_ms = 0;
+    VkDeviceSize allocated_bytes = 0, local_bytes = 0;
     VkInstance instance() const noexcept { return instance_; }
     VkPhysicalDevice physical_device() const noexcept { return physical_device_; }
     VkDevice device() const noexcept { return device_; }

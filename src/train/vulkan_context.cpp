@@ -1,5 +1,7 @@
 #include "vulkan_context.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -54,9 +56,21 @@ void VulkanContext::reset() noexcept {
     compute_queue_ = VK_NULL_HANDLE;
     compute_queue_family_ = 0;
     validation_layers_.clear();
+    allocated_bytes = local_bytes = 0;
+    submit_ms = 0;
 }
 
-bool VulkanContext::initialize(std::string &error) {
+bool matches_backend(Backend backend, VkPhysicalDeviceType type, std::string name) {
+    if (backend == Backend::Default) return true;
+    if (backend == Backend::Cpu) return type == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (type != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        return false;
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+    return name.find("llvmpipe") == std::string::npos && name.find("lavapipe") == std::string::npos &&
+           name.find("swiftshader") == std::string::npos;
+}
+
+bool VulkanContext::initialize(std::string &error, Backend backend) {
     reset();
     error.clear();
 
@@ -111,7 +125,17 @@ bool VulkanContext::initialize(std::string &error) {
         return false;
     }
 
+    if (backend == Backend::Vulkan) {
+        std::stable_partition(devices.begin(), devices.end(), [backend](VkPhysicalDevice candidate) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(candidate, &props);
+            return device_priority(backend, props.deviceType) > 0;
+        });
+    }
     for (VkPhysicalDevice candidate : devices) {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(candidate, &properties);
+        if (!matches_backend(backend, properties.deviceType, properties.deviceName)) continue;
         std::vector<const char *> device_extensions;
         uint32_t extension_count = 0;
         if (vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extension_count, nullptr) == VK_SUCCESS) {
@@ -159,7 +183,11 @@ bool VulkanContext::initialize(std::string &error) {
         }
     }
 
-    error = "no Vulkan device with a compute and transfer queue was found";
+    if (backend == Backend::Cpu)
+        error = "--backend cpu requires a software Vulkan CPU device (e.g. Lavapipe)";
+    else if (backend == Backend::Vulkan)
+        error = "--backend vulkan requires a hardware Vulkan GPU; llvmpipe/Lavapipe is not supported";
+    else error = "no Vulkan device with a compute and transfer queue was found";
     reset();
     return false;
 }

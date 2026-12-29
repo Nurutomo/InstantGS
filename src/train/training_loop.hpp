@@ -3,6 +3,7 @@
 
 #include "vulkan_adam.hpp"
 #include "vulkan_prune.hpp"
+#include "vulkan_loss.hpp"
 #include <optional>
 #include "densification.hpp"
 #include "trainer.hpp"
@@ -24,6 +25,7 @@ struct TrainingConfig {
     std::uint64_t seed = 0;
     std::string model_path;
     std::uint64_t resume_iteration = 0;
+    bool prepare_next_view = true;
 };
 
 struct TrainingIterationStats {
@@ -31,6 +33,7 @@ struct TrainingIterationStats {
     int sh_degree = 0;
     int views = 0;
     double loss = 0.0;
+    double update_ms = 0, submit_ms = 0, forward_ms = 0, loss_ms = 0, backward_ms = 0, optimizer_ms = 0;
     std::size_t gaussians = 0;
     std::size_t pruned = 0;
     std::size_t split = 0;
@@ -41,14 +44,16 @@ struct TrainingIterationStats {
 class Trainer {
 public:
     bool initialize(TrainingDataset dataset, gaussian_cloud initial_model,
-                    const TrainingConfig &config, std::string &error);
+                    const TrainingConfig &config, std::string &error,
+                    VulkanContext context = {});
     bool initialize(TrainingDataset dataset, gaussian_cloud initial_model,
                     const CompiledSchedule &schedule, const TrainingConfig &config,
-                    std::string &error);
+                    std::string &error, VulkanContext context = {});
     bool load_checkpoint(const std::string &model_path, int iteration, std::string &error);
     // Returning false stops training with the completed update intact and propagates error.
     using PostUpdate = std::function<bool(const TrainingIterationStats &, std::string &error)>;
     bool run(std::string &error, const PostUpdate &after_update = {});
+    VulkanContext &context() noexcept { return context_; }
     VkPhysicalDeviceType device_type() const noexcept;
     bool run_iteration(int iteration, std::string &error);
     bool save_checkpoint(const std::string &model_path, int iteration, std::string &error) const;
@@ -69,6 +74,7 @@ private:
     VulkanContext context_;
     VulkanForwardPipeline pipeline_;
     std::optional<VulkanAdam> optimizer_;
+    std::optional<VulkanLoss> loss_;
     VulkanComputePipeline ema_;
     std::optional<VulkanPruneScorer> prune_scorer_;
     int ema_segment_steps_ = 1;

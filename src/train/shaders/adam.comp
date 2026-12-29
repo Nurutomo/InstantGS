@@ -2,16 +2,25 @@
 
 // One workgroup per component and 32-Gaussian exponent block.
 layout(local_size_x = 32) in;
-struct Input { float parameter, gradient, first, second; uint packed, enabled; float entropy_inverse_counts; };
-struct Output { float parameter, first, second; uint packed, flags; };
-layout(std430, binding = 0) readonly buffer Inputs { Input src[]; };
-layout(std430, binding = 1) writeonly buffer Outputs { Output dst[]; };
+struct State { float parameter, first, second; uint packed, flags; };
+// Gradients, then mask/entropy pairs per Gaussian. Fallback appends the seed here.
+layout(std430, binding = 0) readonly buffer Inputs { uint src[]; };
+// Separate halves avoid races between workgroups reading shared RGB histories.
+layout(std430, binding = 1) buffer States { State data[]; };
 layout(push_constant) uniform Push {
     uint count, base, components, step, sparse;
     float beta1, beta2, correction1, correction2_sqrt, epsilon, threshold;
     float xyz_lr, dc_lr, opacity_lr, scale_lr, rotation_lr, sh_lr;
     float scale_penalty, entropy, cutoff, limit;
+    uint readBase, writeBase, fallback;
 } pc;
+
+State loadState(uint index) {
+    if (pc.fallback == 0) return data[pc.readBase + index];
+    uint p = pc.readBase + 5 * index;
+    return State(uintBitsToFloat(src[p]), uintBitsToFloat(src[p+1]),
+                 uintBitsToFloat(src[p+2]), src[p+3], src[p+4]);
+}
 shared uint maxFirst, maxRoot, maxSH, blockUpdates;
 
 int exponentFor(uint bits, bool sh) {
@@ -44,9 +53,9 @@ uint encode(float x, int exponent, bool stochastic, float u) {
     return signBit | min(code, 126u);
 }
 
-// Bit zero tracks stored moments; upper bits carry the per-Gaussian render mask.
-bool packedState(Input a) { return pc.sparse != 0 && (a.enabled & 1u) != 0; }
-float oldRoot(Input a) {
+// Bit zero tracks stored moments; bits 8..15 hold the signed SH exponent.
+bool packedState(State a) { return pc.sparse != 0 && (a.flags & 1u) != 0; }
+float oldRoot(State a) {
     return packedState(a) ? decode(a.packed >> 8, int(a.packed) >> 24) : sqrt(max(0.0, a.second));
 }
 bool live(float g) { return pc.sparse == 0 || abs(g) > pc.threshold; }
@@ -57,7 +66,10 @@ void main() {
     uint i = (gl_WorkGroupID.x / pc.components) * 32 + lane;
     bool valid = i < pc.count;
     uint index = c * pc.count + min(i, pc.count - 1);
-    Input a = src[index];
+    State a = loadState(index);
+    float gradient = uintBitsToFloat(src[index]);
+    uint meta = pc.components * pc.count + 2 * min(i, pc.count - 1);
+    float inverseCounts = uintBitsToFloat(src[meta + 1]);
     bool sh = c >= 14;
     bool dc = c >= 3 && c < 6;
     uint stride = sh ? (pc.components - 14) / 3 : 1;
@@ -67,18 +79,18 @@ void main() {
     uint parameterStream = 128 + coefficient * 3 + (c - 14) / stride;
     float lr = c < 3 ? pc.xyz_lr : dc ? pc.dc_lr : c == 6 ? pc.opacity_lr :
                c < 10 ? pc.scale_lr : c < 14 ? pc.rotation_lr : pc.sh_lr;
-    uint mask = a.enabled >> 1;
+    uint mask = src[meta];
     bool masked = pc.sparse != 0 && mask != 0;
     // Dense training updates main parameters even outside the view, but not SH-rest.
-    bool update = masked ? (mask == 2 || (mask == 3 && !sh)) : live(a.gradient);
+    bool update = masked ? (mask == 2 || (mask == 3 && !sh)) : live(gradient);
     float probability = 0.0;
-    bool entropy = c == 6 && pc.entropy != 0.0 && a.entropy_inverse_counts > 0.0;
+    bool entropy = c == 6 && pc.entropy != 0.0 && inverseCounts > 0.0;
     if (entropy) {
         probability = 1.0 / (1.0 + exp(-a.parameter));
         entropy = probability > pc.cutoff && probability < 1.0 - pc.cutoff;
         if (masked && entropy) update = true;
     }
-    bool enabled = (a.enabled & 1u) != 0 || (update && pc.sparse != 0);
+    bool enabled = (a.flags & 1u) != 0 || (update && pc.sparse != 0);
     bool rootEnabled = enabled; // DC shares only the root value; SH also shares its block exponent.
     precise float first = a.first;
     precise float second = a.second;
@@ -87,34 +99,36 @@ void main() {
         precise float squares = 0.0, history = 0.0;
         bool anyLive = false;
         for (uint k = 0; k < 3; ++k) {
-            Input rgb = src[((dc ? 3 : 14 + coefficient) + k * stride) * pc.count + min(i, pc.count - 1)];
+            uint j = ((dc ? 3 : 14 + coefficient) + k * stride) * pc.count + min(i, pc.count - 1);
+            State rgb = loadState(j);
+            float g = uintBitsToFloat(src[j]);
             float r = oldRoot(rgb);
             history += r * r;
-            bool rgbUpdate = masked ? update : live(rgb.gradient);
+            bool rgbUpdate = masked ? update : live(g);
             if (rgbUpdate) {
-                squares += rgb.gradient * rgb.gradient;
+                squares += g * g;
                 anyLive = true;
             }
-            if (sh && ((rgb.enabled & 1u) != 0 || rgbUpdate)) rootEnabled = true;
+            if (sh && ((rgb.flags & 1u) != 0 || rgbUpdate)) rootEnabled = true;
         }
         root = sqrt(history / 3.0);
         if (anyLive) root = sqrt(pc.beta2 * root * root + (1.0 - pc.beta2) * squares / 3.0);
         second = root * root;
     } else if (update) {
-        second = pc.beta2 * root * root + (1.0 - pc.beta2) * a.gradient * a.gradient;
+        second = pc.beta2 * root * root + (1.0 - pc.beta2) * gradient * gradient;
         root = sqrt(max(0.0, second));
         if (pc.sparse != 0) second = root * root;
     }
-    precise float value = a.parameter;
+    precise float value = sh ? ldexp(a.parameter, bitfieldExtract(int(a.flags), 8, 8)) : a.parameter;
     precise float inv = 1.0 / pc.epsilon;
     if ((update || sh) && packedState(a)) first = decode(a.packed, bitfieldExtract(int(a.packed), 16, 8));
     if (update) {
-        first = pc.beta1 * first + (1.0 - pc.beta1) * a.gradient;
+        first = pc.beta1 * first + (1.0 - pc.beta1) * gradient;
         inv = 1.0 / (root / pc.correction2_sqrt + pc.epsilon);
         value -= lr * (first / pc.correction1) * inv;
     }
     if (entropy)
-        value -= lr * clamp(pc.entropy * a.entropy_inverse_counts * probability * (1.0 - probability) * -a.parameter * inv, -pc.limit, pc.limit);
+        value -= lr * clamp(pc.entropy * inverseCounts * probability * (1.0 - probability) * -a.parameter * inv, -pc.limit, pc.limit);
     if (c >= 7 && c < 10 && pc.scale_penalty != 0.0 && (!masked || update))
         value -= lr * clamp(pc.scale_penalty * exp(a.parameter) * inv, -pc.limit, pc.limit);
 
@@ -129,8 +143,9 @@ void main() {
     barrier();
     if (!valid) return;
     if (masked && blockUpdates == 0) {
-        // Flag 4 leaves the original SH byte and block exponent in host storage.
-        dst[index] = Output(a.parameter, a.first, a.second, a.packed, (a.enabled & 1u) | 4u);
+        // Preserve the original SH code and exponent, clearing only the updated bit.
+        a.flags &= ~2u;
+        data[pc.writeBase + index] = a;
         return;
     }
     uint packed = a.packed;
@@ -146,8 +161,8 @@ void main() {
     uint flags = uint(enabled) | (uint(update) << 1);
     if (sh) {
         int e = exponentFor(maxSH, true);
-        flags |= uint(e) << 8;
+        flags |= (uint(e) & 255u) << 8;
         value = clamp(floor(ldexp(value, -e) + uniformRound(parameterStream, pc.base + i)), -128.0, 127.0);
     }
-    dst[index] = Output(value, first, second, packed, flags);
+    data[pc.writeBase + index] = State(value, first, second, packed, flags);
 }

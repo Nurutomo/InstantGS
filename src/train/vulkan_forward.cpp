@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,14 +13,6 @@
 
 namespace instantgs {
 namespace {
-
-struct GpuGaussianInput {
-    float position_opacity[4];
-    float dc_scale_x[4];
-    float scale_yz[4];
-    float rotation_wxyz[4];
-    float color_override[4]; // activated RGB + flag (SH degree > 0)
-};
 
 struct GpuGaussianProjection {
     float mean_conic_a_b[4];
@@ -73,11 +66,7 @@ struct BackwardPushConstants {
     std::uint32_t live_offsets, bucket_count, gather;
 };
 
-struct Buffer {
-    VkBuffer handle = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize size = 0;
-};
+using Buffer = ComputeBuffer;
 
 bool fail(std::string &error, std::string message) {
     error = std::move(message);
@@ -90,16 +79,26 @@ std::string result_message(const char *operation, VkResult result) {
 
 #include "embedded.hpp"
 
+void destroy_buffer(VulkanContext &context, Buffer &buffer) noexcept;
+
 bool create_buffer(VulkanContext &context, VkDeviceSize size, VkBufferUsageFlags usage,
                    VkMemoryPropertyFlags properties, Buffer &out, std::string &error) {
     const VkDevice device = context.device();
+    if (out.capacity >= size && out.usage == usage && out.properties == properties) {
+        out.size = size;
+        return true;
+    }
+    destroy_buffer(context, out);
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     info.size = size;
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkResult result = vkCreateBuffer(device, &info, nullptr, &out.handle);
-    if (result != VK_SUCCESS) return fail(error, result_message("vkCreateBuffer", result));
+    if (result != VK_SUCCESS) {
+        out.handle = VK_NULL_HANDLE;
+        return fail(error, result_message("vkCreateBuffer", result));
+    }
     out.size = size;
 
     VkMemoryRequirements requirements{};
@@ -121,13 +120,27 @@ bool create_buffer(VulkanContext &context, VkDeviceSize size, VkBufferUsageFlags
     allocation.allocationSize = requirements.size;
     allocation.memoryTypeIndex = memory_type;
     result = vkAllocateMemory(device, &allocation, nullptr, &out.memory);
-    if (result != VK_SUCCESS) return fail(error, result_message("vkAllocateMemory", result));
+    if (result != VK_SUCCESS) {
+        out.memory = VK_NULL_HANDLE;
+        destroy_buffer(context, out);
+        return fail(error, result_message("vkAllocateMemory", result));
+    }
     result = vkBindBufferMemory(device, out.handle, out.memory, 0);
     if (result != VK_SUCCESS) return fail(error, result_message("vkBindBufferMemory", result));
+    out.allocation_bytes = requirements.size;
+    out.local = (memory_properties.memoryTypes[memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    context.allocated_bytes += out.allocation_bytes;
+    if (out.local) context.local_bytes += out.allocation_bytes;
+    out.capacity = size;
+    out.usage = usage;
+    out.properties = properties;
     return true;
 }
 
-void destroy_buffer(VkDevice device, Buffer &buffer) noexcept {
+void destroy_buffer(VulkanContext &context, Buffer &buffer) noexcept {
+    const auto device = context.device();
+    context.allocated_bytes -= buffer.allocation_bytes;
+    if (buffer.local) context.local_bytes -= buffer.allocation_bytes;
     if (buffer.handle != VK_NULL_HANDLE) vkDestroyBuffer(device, buffer.handle, nullptr);
     if (buffer.memory != VK_NULL_HANDLE) vkFreeMemory(device, buffer.memory, nullptr);
     buffer = {};
@@ -163,7 +176,7 @@ bool create_pipeline(VulkanComputePipeline &pipeline, const std::string &shader_
     if (result != VK_SUCCESS) return fail(error, result_message("vkCreateShaderModule", result));
 
     const std::uint32_t binding_count =
-        shader_path.find("forward_composite_backward.comp.spv") != std::string::npos ? 3u :
+        shader_path.find("forward_composite_backward.comp.spv") != std::string::npos ? 4u :
         shader_path.find("forward_composite.comp.spv") != std::string::npos ? 4u : 2u;
     pipeline.descriptor_binding_count = binding_count;
     VkDescriptorSetLayoutBinding bindings[4]{};
@@ -265,28 +278,45 @@ struct Dispatch {
     std::uint32_t x, y;
 };
 
+struct ResidentCopy {
+    const Buffer &staging, &state;
+    VkDeviceSize read_offset, write_offset;
+    bool seed;
+};
+
 // Each distinct pipeline owns one descriptor set. Repeat a pipeline only with the same set.
 bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
-                    const Buffer *clear = nullptr) {
+                    const Buffer *clear = nullptr, const ResidentCopy *copy = nullptr) {
     VulkanContext &context = *passes.begin()->pipeline.context;
     const VkDevice device = context.device();
-    VkCommandPoolCreateInfo pool_info{};
-    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_info.queueFamilyIndex = context.compute_queue_family();
-    VkCommandPool command_pool = VK_NULL_HANDLE;
-    VkResult result = vkCreateCommandPool(device, &pool_info, nullptr, &command_pool);
-    if (result != VK_SUCCESS) return fail(error, result_message("vkCreateCommandPool", result));
+    auto &owner = passes.begin()->pipeline;
+    auto &command_pool = owner.command_pool;
+    auto &command = owner.command;
+    VkResult result;
+    if (command_pool) {
+        result = vkResetCommandPool(device, command_pool, 0);
+        if (result != VK_SUCCESS) return fail(error, result_message("vkResetCommandPool", result));
+    } else {
+        VkCommandPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool_info.queueFamilyIndex = context.compute_queue_family();
+        result = vkCreateCommandPool(device, &pool_info, nullptr, &command_pool);
+        if (result != VK_SUCCESS) {
+            command_pool = VK_NULL_HANDLE;
+            return fail(error, result_message("vkCreateCommandPool", result));
+        }
 
-    VkCommandBufferAllocateInfo allocation{};
-    allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocation.commandPool = command_pool;
-    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocation.commandBufferCount = 1;
-    VkCommandBuffer command = VK_NULL_HANDLE;
-    result = vkAllocateCommandBuffers(device, &allocation, &command);
-    if (result != VK_SUCCESS) {
-        vkDestroyCommandPool(device, command_pool, nullptr);
-        return fail(error, result_message("vkAllocateCommandBuffers", result));
+        VkCommandBufferAllocateInfo allocation{};
+        allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocation.commandPool = command_pool;
+        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocation.commandBufferCount = 1;
+        result = vkAllocateCommandBuffers(device, &allocation, &command);
+        if (result != VK_SUCCESS) {
+            vkDestroyCommandPool(device, command_pool, nullptr);
+            command_pool = VK_NULL_HANDLE;
+            return fail(error, result_message("vkAllocateCommandBuffers", result));
+        }
     }
 
     VkCommandBufferBeginInfo begin{};
@@ -304,6 +334,11 @@ bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
         };
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto shader_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        if (copy && copy->seed) {
+            VkBufferCopy region{0, copy->read_offset, copy->staging.size};
+            vkCmdCopyBuffer(command, copy->staging.handle, copy->state.handle, 1, &region);
+            barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, compute, shader_access);
+        }
         if (clear) vkCmdFillBuffer(command, clear->handle, 0, clear->size, 0);
         for (const auto &pass : passes) {
             if (&pass != passes.begin())
@@ -319,6 +354,17 @@ bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
                                pipeline.push_constant_size, pass.push);
             vkCmdDispatch(command, pass.x, pass.y, 1);
         }
+        if (clear) {
+            // Forward bucket checkpoints may be consumed directly by a later backward submission.
+            barrier(compute | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    compute, VK_ACCESS_SHADER_READ_BIT);
+        }
+        if (copy) {
+            barrier(compute, VK_ACCESS_SHADER_WRITE_BIT, compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferCopy region{copy->write_offset, 0, copy->staging.size};
+            vkCmdCopyBuffer(command, copy->state.handle, copy->staging.handle, 1, &region);
+        }
         barrier(compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -329,10 +375,12 @@ bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &command;
+        const auto start = std::chrono::steady_clock::now();
         result = vkQueueSubmit(context.compute_queue(), 1, &submit, VK_NULL_HANDLE);
         if (result == VK_SUCCESS) result = vkQueueWaitIdle(context.compute_queue());
+        context.submit_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
     }
-    vkDestroyCommandPool(device, command_pool, nullptr);
     if (result != VK_SUCCESS) return fail(error, result_message("Vulkan compute submission", result));
     return true;
 }
@@ -986,26 +1034,78 @@ bool run_compute(VulkanComputePipeline &pipeline, const Buffer &input, const Buf
 
 bool dispatch_words(VulkanComputePipeline &pipeline, std::vector<std::uint32_t> &input,
                     std::vector<std::uint32_t> &output, const void *push,
-                    std::uint32_t groups, std::string &error) {
+                    std::uint32_t groups, std::string &error, std::uint32_t channels) {
     if (!pipeline.context || !pipeline.context->ready() || !pipeline.pipeline || !push ||
         !groups || input.empty() || output.empty()) return fail(error, "invalid Vulkan dispatch");
     auto &context = *pipeline.context;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(context.physical_device(), &props);
-    if (groups > props.limits.maxComputeWorkGroupCount[0] ||
+    if (!channels || channels > props.limits.maxComputeWorkGroupCount[1] ||
+        groups > props.limits.maxComputeWorkGroupCount[0] ||
         std::max(input.size(), output.size()) > props.limits.maxStorageBufferRange / 4)
         return fail(error, "Vulkan dispatch exceeds device limits");
-    Buffer src, dst;
+    auto &src = pipeline.scratch[0], &dst = pipeline.scratch[1];
     constexpr auto memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const auto device = context.device();
     const bool ok = create_buffer(context, input.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, memory, src, error) &&
                     create_buffer(context, output.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, memory, dst, error) &&
                     transfer_buffer(device, src, input.data(), src.size, true, error) &&
-                    run_compute(pipeline, src, dst, push, groups, 1, error) &&
+                    run_compute(pipeline, src, dst, push, groups, channels, error) &&
                     transfer_buffer(device, dst, output.data(), dst.size, false, error);
-    destroy_buffer(device, dst);
-    destroy_buffer(device, src);
     return ok;
+}
+
+void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches) {
+    while (pipeline.resident.size() > keep_batches) {
+        destroy_buffer(*pipeline.context, pipeline.resident.back());
+        pipeline.resident.pop_back();
+    }
+}
+
+bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
+                       std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
+                       std::vector<std::uint32_t> &output, bool write_second, const void *push,
+                       std::uint32_t groups, std::string &error, bool &unavailable) {
+    unavailable = false;
+    if (!pipeline.pipeline || !push || !groups || input.empty() || output.empty() ||
+        (seed && seed->size() != output.size())) return fail(error, "invalid resident dispatch");
+    auto &context = *pipeline.context;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
+    if (groups > props.limits.maxComputeWorkGroupCount[0] || input.size() > props.limits.maxStorageBufferRange / 4 ||
+        output.size() > props.limits.maxStorageBufferRange / 8) {
+        unavailable = true;
+        return fail(error, "resident dispatch exceeds device limits");
+    }
+    const VkDeviceSize bytes = output.size() * 4;
+    if (batch_index >= pipeline.resident.size()) pipeline.resident.resize(batch_index + 1);
+    auto &state = pipeline.resident[batch_index];
+    if (!seed && (state.capacity < bytes * 2 || state.size != bytes * 2))
+        return fail(error, "missing initial resident state");
+    auto &src = pipeline.scratch[0], &staging = pipeline.scratch[2];
+    constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr auto transfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!create_buffer(context, bytes * 2, transfer | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, state, error) ||
+        !create_buffer(context, input.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, src, error) ||
+        !create_buffer(context, bytes, transfer, host, staging, error)) {
+        unavailable = true;
+        return false;
+    }
+    const auto device = context.device();
+    if (seed) {
+        void *mapped = nullptr;
+        const auto result = vkMapMemory(device, staging.memory, 0, bytes, 0, &mapped);
+        if (result != VK_SUCCESS) return fail(error, result_message("vkMapMemory", result));
+        std::memcpy(mapped, seed->data(), bytes);
+        vkUnmapMemory(device, staging.memory);
+    }
+    VkDescriptorSet set{};
+    const ResidentCopy copy{staging, state, write_second ? 0 : bytes, write_second ? bytes : 0, seed != nullptr};
+    return transfer_buffer(device, src, input.data(), src.size, true, error) &&
+           allocate_descriptor(pipeline, src, state, set, error) &&
+           submit_compute({{pipeline, set, push, groups, 1}}, error, nullptr, &copy) &&
+           transfer_buffer(device, staging, output.data(), bytes, false, error);
 }
 
 VulkanComputePipeline::~VulkanComputePipeline() { reset(); }
@@ -1013,12 +1113,19 @@ VulkanComputePipeline::~VulkanComputePipeline() { reset(); }
 void VulkanComputePipeline::reset() noexcept {
     if (context && context->ready()) {
         const VkDevice device = context->device();
+        if (command_pool) vkDestroyCommandPool(device, command_pool, nullptr);
+        for (auto &buffer : scratch) destroy_buffer(*context, buffer);
+        release_resident(*this);
         if (descriptor_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
         if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
         if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, layout, nullptr);
         if (set_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
         if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
     }
+    scratch = {};
+    resident.clear();
+    command_pool = VK_NULL_HANDLE;
+    command = VK_NULL_HANDLE;
     descriptor_pool = VK_NULL_HANDLE;
     pipeline = VK_NULL_HANDLE;
     layout = VK_NULL_HANDLE;
@@ -1082,7 +1189,8 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
                                   const std::vector<float> &pixel_gradient_chw,
                                   std::vector<ProjectedGradient> &gradient, std::string &error,
                                   std::uint32_t tile_cols, std::uint32_t tile_rows,
-                                  const VulkanForwardRetainedState *retained) {
+                                  const VulkanForwardRetainedState *retained,
+                                  const ComputeBuffer *device_buckets, const ComputeBuffer *device_projection) {
     const float backward_compact_box_mult = retained ? retained->compact_box_mult : 1.0f;
     processed_buckets = 0;
     gradient.clear();
@@ -1128,7 +1236,9 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
     constexpr std::size_t kPackedGaussianFloats = 14;
     const std::uint32_t tile_count = static_cast<std::uint32_t>(tile_count_64);
     const std::size_t tile_range_words = static_cast<std::size_t>(tile_count) * 3u;
-    const std::size_t gaussian_words = splats.size() * kPackedGaussianFloats;
+    if (device_projection && (!retained || device_projection->size != splats.size() * sizeof(GpuGaussianProjection)))
+        return fail(error, "invalid retained projection buffer");
+    const std::size_t gaussian_words = device_projection ? 0 : splats.size() * kPackedGaussianFloats;
     const std::size_t pixel_gradient_offset = gaussian_words;
     const std::size_t state_offset = gaussian_words + pixel_gradient_chw.size();
     const std::size_t state_words = retained ? ((height + 1ull) / 2) * 2 * width : 0;
@@ -1141,7 +1251,7 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
         std::memcpy(&bits, &value, sizeof(bits));
         packed[offset] = bits;
     };
-    for (std::size_t i = 0; i < splats.size(); ++i) {
+    if (!device_projection) for (std::size_t i = 0; i < splats.size(); ++i) {
         const ForwardGaussian &g = splats[i];
         const std::size_t base = i * kPackedGaussianFloats;
         const float values[] = {g.mean_x, g.mean_y, g.conic_a, g.conic_b, g.conic_c,
@@ -1163,8 +1273,8 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
             retained->image_chw.size() != pixel_gradient_chw.size() ||
             retained->tile_words.size() < tile_range_words ||
             retained->projected.size() != splats.size() ||
-            retained->bucket_states.size() != static_cast<std::size_t>(retained->total_buckets) *
-                                               kTilePixels * 2u) {
+            (device_buckets ? device_buckets->size / sizeof(std::uint32_t) : retained->bucket_states.size()) !=
+                static_cast<std::size_t>(retained->total_buckets) * kTilePixels * 2u) {
             return fail(error, "retained forward tile or bucket state is invalid");
         }
         const auto &words = retained->tile_words;
@@ -1197,7 +1307,7 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
         std::copy(retained->contributors.begin(), retained->contributors.end(), packed.begin() + state_offset);
         std::memcpy(packed.data() + state_offset + state_words, retained->image_chw.data(),
                     retained->image_chw.size() * sizeof(float));
-        backward_states = retained->bucket_states;
+        if (!device_buckets) backward_states = retained->bucket_states;
     } else {
         tile_words = build_tile_words(
             width, height, splats.size(),
@@ -1230,15 +1340,21 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
     };
     visit_live([&](auto id, auto, auto) { ++cursor[id + 1]; });
     for (std::size_t i = 1; i < cursor.size(); ++i) cursor[i] += cursor[i - 1];
-    if (packed.size() + cursor.size() + 2ull * cursor.back() > UINT32_MAX)
+    // Retained gather needs only a partial index, not the tile/step pair.
+    const std::size_t job_words = retained ? 1 : 2;
+    if (packed.size() + cursor.size() + job_words * cursor.back() > UINT32_MAX)
         return fail(error, "backward work list exceeds shader limits");
     packed.insert(packed.end(), cursor.begin(), cursor.end());
     const auto base = packed.size();
-    packed.resize(base + 2ull * cursor.back());
+    packed.resize(base + job_words * cursor.back());
+    std::uint32_t partial_index = 0;
     visit_live([&](auto id, auto tile, auto step) {
-        const auto slot = base + 2ull * cursor[id]++;
-        packed[slot] = tile;
-        packed[slot + 1] = step;
+        const auto slot = base + job_words * cursor[id]++;
+        if (retained) packed[slot] = partial_index++;
+        else {
+            packed[slot] = tile;
+            packed[slot + 1] = step;
+        }
     });
     const auto live_offsets = static_cast<std::uint32_t>(packed.size());
     std::uint32_t live_pairs = 0, live_buckets = 0;
@@ -1253,42 +1369,35 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
         packed.push_back(live_pairs);
     }
     VulkanContext &context = *pipeline.context;
-    Buffer input_buffer, output_buffer, retained_buffer;
+    auto &[input_buffer, output_buffer, retained_buffer] = pipeline.scratch;
     const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkDeviceSize input_size = packed.size() * sizeof(std::uint32_t);
     // Two queue counters, final gradients, then one partial per live pair.
     const VkDeviceSize result_size = (2 + splats.size() * 11) * sizeof(float);
     const VkDeviceSize output_size = result_size + 44ull * live_pairs;
-    auto cleanup = [&] {
-        destroy_buffer(context.device(), retained_buffer);
-        destroy_buffer(context.device(), output_buffer);
-        destroy_buffer(context.device(), input_buffer);
-    };
     if (input_size == 0 || splats.empty()) {
         if (splats.empty()) return true;
         return fail(error, "Vulkan backward buffer size is zero");
     }
-    if (backward_states.empty()) backward_states.resize(2);
-    const VkDeviceSize retained_size = backward_states.size() * sizeof(std::uint32_t);
+    if (!device_buckets && backward_states.empty()) backward_states.resize(2);
+    const VkDeviceSize retained_size = device_buckets ? device_buckets->size : backward_states.size() * sizeof(std::uint32_t);
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(context.physical_device(), &props);
     if (std::max({input_size, output_size, retained_size}) > props.limits.maxStorageBufferRange ||
-        (splats.size()+63)/64 > props.limits.maxComputeWorkGroupCount[0])
+        (splats.size()+127)/128 > props.limits.maxComputeWorkGroupCount[0])
         return fail(error, "backward queue exceeds Vulkan device limits");
     std::uint32_t counters[2]{};
     if (!create_buffer(context, input_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        input_buffer, error) ||
         !create_buffer(context, output_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        output_buffer, error) ||
-        !create_buffer(context, retained_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
-                       retained_buffer, error) ||
+        (!device_buckets && !create_buffer(context, retained_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                            host_memory, retained_buffer, error)) ||
         !transfer_buffer(context.device(), output_buffer, counters, sizeof(counters), true, error) ||
         !transfer_buffer(context.device(), input_buffer, packed.data(), input_size, true, error) ||
-        !transfer_buffer(context.device(), retained_buffer,
-                         backward_states.data(),
-                         retained_size, true, error)) {
-        cleanup();
+        (!device_buckets && !transfer_buffer(context.device(), retained_buffer, backward_states.data(),
+                                              retained_size, true, error))) {
         return false;
     }
 
@@ -1299,16 +1408,17 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
                                live_offsets, retained ? retained->total_buckets : 0u, 0u};
     auto gather = push;
     gather.gather = 1;
-    const auto groups = retained ? std::clamp((push.bucket_count + 3u) / 4u, 1u, props.limits.maxComputeWorkGroupCount[0])
-                                 : (push.gaussian_count + 63u) / 64u;
+    const auto groups = retained ? std::clamp(push.bucket_count, 1u, props.limits.maxComputeWorkGroupCount[0])
+                                 : (push.gaussian_count + 127u) / 128u;
     VkDescriptorSet set = VK_NULL_HANDLE;
     std::vector<float> values(2 + splats.size() * 11);
-    bool ok = allocate_descriptor(pipeline, input_buffer, output_buffer, set, error, &retained_buffer);
+    bool ok = allocate_descriptor(pipeline, input_buffer, output_buffer, set, error,
+                                  device_buckets ? device_buckets : &retained_buffer,
+                                  device_projection ? device_projection : &input_buffer);
     const Dispatch backward{pipeline, set, &push, groups, 1};
-    const Dispatch reduce{pipeline, set, &gather, (push.gaussian_count + 63u) / 64u, 1};
+    const Dispatch reduce{pipeline, set, &gather, (push.gaussian_count + 127u) / 128u, 1};
     ok = ok && (retained ? submit_compute({backward, reduce}, error) : submit_compute({backward}, error)) &&
         transfer_buffer(context.device(), output_buffer, values.data(), result_size, false, error);
-    cleanup();
     if (!ok) return false;
     std::memcpy(&processed_buckets, values.data() + 1, sizeof(processed_buckets));
     if (processed_buckets != live_buckets) return fail(error, "incomplete Vulkan backward bucket queue: " +
@@ -1329,6 +1439,7 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
 VulkanForwardPipeline::~VulkanForwardPipeline() { reset(); }
 
 void VulkanForwardPipeline::reset() noexcept {
+    bucket_token_.reset();
     composite_backward.pipeline.reset();
     binning_emit.reset();
     binning.reset();
@@ -1399,6 +1510,7 @@ bool VulkanForwardPipeline::project(const gaussian_cloud &cloud, const camera &c
 bool VulkanForwardPipeline::project(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
                                     std::vector<ProjectedSplat> &projected,
                                     std::string &error, float depth_scale) {
+    bucket_token_.reset();
     projected.clear();
     error.clear();
     if (cpu_fallback_ || !projection.context || !projection.context->ready() ||
@@ -1415,34 +1527,26 @@ bool VulkanForwardPipeline::project(const gaussian_cloud &cloud, const camera &c
     const std::size_t count = inputs.size();
     if (count == 0) return true;
     VulkanContext &context = *projection.context;
-    Buffer input_buffer, output_buffer;
+    auto &input_buffer = projection.scratch[0], &output_buffer = projection.scratch[1];
     const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkDeviceSize input_size = count * sizeof(GpuGaussianInput);
     const VkDeviceSize output_size = count * sizeof(GpuGaussianProjection);
-    auto cleanup = [&] {
-        destroy_buffer(context.device(), output_buffer);
-        destroy_buffer(context.device(), input_buffer);
-    };
     if (!create_buffer(context, input_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        input_buffer, error) ||
         !create_buffer(context, output_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        output_buffer, error) ||
         !transfer_buffer(context.device(), input_buffer, inputs.data(), input_size, true, error)) {
-        cleanup();
         return false;
     }
     if (!run_compute(projection, input_buffer, output_buffer, &camera_push,
                      static_cast<std::uint32_t>((count + 63) / 64), 1, error)) {
-        cleanup();
         return false;
     }
     std::vector<GpuGaussianProjection> gpu(count);
     if (!transfer_buffer(context.device(), output_buffer, gpu.data(), output_size, false, error)) {
-        cleanup();
         return false;
     }
-    cleanup();
 
     projected.reserve(count);
     for (std::size_t sorted_index = 0; sorted_index < count; ++sorted_index) {
@@ -1502,7 +1606,8 @@ bool VulkanForwardPipeline::backward_parameters_impl(
         return fail(error, "SH degree must be between zero and three");
     }
     default_sh_degree_ = sh_degree;
-    std::vector<ProjectedSplat> projected;
+    std::vector<ProjectedSplat> recomputed;
+    const auto &projected = retained ? retained->projected : recomputed;
     if (retained) {
         if (cam.width <= 0 || cam.height <= 0 ||
             retained->width != static_cast<std::uint32_t>(cam.width) ||
@@ -1514,8 +1619,9 @@ bool VulkanForwardPipeline::backward_parameters_impl(
             gradient.clear();
             return fail(error, "retained forward state does not match the camera or model");
         }
-        projected = retained->projected;
-    } else if (!project(cloud, cam, projected, error)) {
+        if (retained->bucket_token && retained->bucket_token != bucket_token_)
+            return fail(error, "training view expired after another render, projection or pipeline reset");
+    } else if (!project(cloud, cam, recomputed, error)) {
         return false;
     }
     if (projected.empty()) {
@@ -1539,7 +1645,9 @@ bool VulkanForwardPipeline::backward_parameters_impl(
         !composite_backward.run(splats, static_cast<std::uint32_t>(cam.width),
                                 static_cast<std::uint32_t>(cam.height), background,
                                 pixel_gradient_chw, projected_gradient, error,
-                                tile_cols, tile_rows, retained))
+                                tile_cols, tile_rows, retained,
+                                retained && retained->bucket_token ? &composite.scratch[1] : nullptr,
+                                retained && retained->bucket_token ? &projection.scratch[1] : nullptr))
         return false;
 
     CameraPushConstants camera_push{};
@@ -1595,13 +1703,34 @@ bool VulkanForwardPipeline::render_float(const gaussian_cloud &cloud, const came
     return render_float_retained(cloud, cam, sh_degree, rgb, retained, error, depth_scale);
 }
 
+PreparedProjection prepare_projection(const gaussian_cloud &cloud, const camera &cam,
+                                      int sh_degree, float depth_scale) {
+    PreparedProjection result;
+    pack_sorted_inputs(cloud, cam, sh_degree, depth_scale, result.inputs, result.order);
+    return result;
+}
+
 bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, const camera &cam,
                                                   int sh_degree, std::vector<float> &rgb,
                                                   VulkanForwardRetainedState &retained,
-                                                  std::string &error, float depth_scale) {
+                                                  std::string &error, float depth_scale,
+                                                  PreparedProjection *prepared) {
+    return render_impl(cloud, cam, sh_degree, &rgb, retained, error, depth_scale, prepared);
+}
+
+bool VulkanForwardPipeline::render_training_view(const gaussian_cloud &cloud, const camera &cam,
+                                                 int sh_degree, VulkanForwardRetainedState &retained,
+                                                 std::string &error, float depth_scale, PreparedProjection *prepared) {
+    return render_impl(cloud, cam, sh_degree, nullptr, retained, error, depth_scale, prepared);
+}
+
+bool VulkanForwardPipeline::render_impl(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
+                                        std::vector<float> *rgb, VulkanForwardRetainedState &retained,
+                                        std::string &error, float depth_scale, PreparedProjection *prepared) {
+    bucket_token_.reset();
     if (sh_degree < 0 || sh_degree > 3) return fail(error, "SH degree must be between zero and three");
     if (cpu_fallback_) return fail(error, "full-precision Vulkan render requires a Vulkan compute device");
-    rgb.clear();
+    if (rgb) rgb->clear();
     retained = {};
     if (!projection.context || !projection.context->ready() ||
         projection.pipeline == VK_NULL_HANDLE || composite.pipeline == VK_NULL_HANDLE)
@@ -1616,7 +1745,7 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
         return fail(error, "Gaussian model is too large for Vulkan projection");
 
     const std::size_t pixel_count = static_cast<std::size_t>(cam.width) * cam.height;
-    rgb.resize(pixel_count * 3);
+    if (rgb) rgb->resize(pixel_count * 3);
     retained.width = static_cast<std::uint32_t>(cam.width);
     retained.height = static_cast<std::uint32_t>(cam.height);
     retained.background = v3(clamp_f(cam.background.x, 0.0f, 1.0f),
@@ -1628,33 +1757,36 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
     retained.tile_index_offset = retained.tile_cols * retained.tile_rows * 3u;
     retained.total_buckets = 0;
     if (cloud.items.empty()) {
+        retained.image_chw.resize(pixel_count * 3);
         const float channels[] = {cam.background.x, cam.background.y, cam.background.z};
         for (std::size_t i = 0; i < pixel_count; ++i)
-            for (int c = 0; c < 3; ++c)
-                rgb[i * 3 + c] = clamp_f(channels[c], 0.0f, 1.0f);
+            for (int c = 0; c < 3; ++c) {
+                const float value = clamp_f(channels[c], 0.0f, 1.0f);
+                if (rgb) (*rgb)[i * 3 + c] = value;
+                retained.image_chw[c * pixel_count + i] = value;
+            }
         return true;
     }
 
     CameraPushConstants camera_push{};
     if (!make_camera_push(cam, cloud.items.size(), camera_push, error)) return false;
-    std::vector<GpuGaussianInput> inputs;
-    std::vector<std::size_t> order;
-    pack_sorted_inputs(cloud, cam, sh_degree, depth_scale, inputs, order);
+    PreparedProjection local;
+    if (!prepared) {
+        local = prepare_projection(cloud, cam, sh_degree, depth_scale);
+        prepared = &local;
+    }
+    auto &inputs = prepared->inputs;
+    const auto &order = prepared->order;
+    if (inputs.size() != cloud.items.size() || order.size() != inputs.size())
+        return fail(error, "prepared projection does not match model");
 
-    Buffer input_buffer, projected_buffer, tile_buffer, retained_buffer, image_buffer, scratch;
+    auto &[input_buffer, projected_buffer, scratch] = projection.scratch;
+    auto &[tile_buffer, retained_buffer, image_buffer] = composite.scratch;
     const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkDeviceSize input_size = inputs.size() * sizeof(GpuGaussianInput);
     const VkDeviceSize projected_size = inputs.size() * sizeof(GpuGaussianProjection);
     const VkDeviceSize image_size = pixel_count * 4 * sizeof(float);
-    auto cleanup = [&] {
-        destroy_buffer(context.device(), scratch);
-        destroy_buffer(context.device(), image_buffer);
-        destroy_buffer(context.device(), retained_buffer);
-        destroy_buffer(context.device(), tile_buffer);
-        destroy_buffer(context.device(), projected_buffer);
-        destroy_buffer(context.device(), input_buffer);
-    };
     if (!create_buffer(context, input_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        input_buffer, error) ||
         !create_buffer(context, projected_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
@@ -1662,7 +1794,6 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
         !create_buffer(context, image_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        image_buffer, error) ||
         !transfer_buffer(context.device(), input_buffer, inputs.data(), input_size, true, error)) {
-        cleanup();
         return false;
     }
 
@@ -1682,10 +1813,8 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
         !submit_compute({{projection, project_set, &camera_push, groups, 1},
                          {binning, count_set, &bins, groups, 1}}, error) ||
         !transfer_buffer(context.device(), scratch, tile_words.data(), header_size, false, error)) {
-        cleanup();
         return false;
     }
-    destroy_buffer(context.device(), scratch);
     std::uint64_t pairs = 0, buckets = 0;
     for (std::size_t t = 0; t < tile_words.size(); t += 3) {
         const auto count = tile_words[t + 1];
@@ -1700,7 +1829,6 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
     const auto tile_size = header_size + pairs * sizeof(std::uint32_t);
     if (tile_size > props.limits.maxStorageBufferRange ||
         buckets * kTilePixels * 8u > props.limits.maxStorageBufferRange) {
-        cleanup();
         return fail(error, "compact tile buffers exceed Vulkan storage range");
     }
     const auto total_buckets = static_cast<std::uint32_t>(buckets);
@@ -1713,14 +1841,14 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
                        host_memory, scratch, error) ||
         !create_buffer(context, tile_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory,
                        tile_buffer, error) ||
-        !create_buffer(context, retained_allocation, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                       host_memory, retained_buffer, error) ||
+        !create_buffer(context, retained_allocation, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       rgb ? host_memory : VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                       retained_buffer, error) ||
         !transfer_buffer(context.device(), tile_buffer, tile_words.data(), header_size, true, error) ||
         !allocate_descriptor(binning, projected_buffer, tile_buffer, emit_set, error) ||
         !allocate_descriptor(binning_emit, tile_buffer, scratch, sort_set, error) ||
         !allocate_descriptor(composite, projected_buffer, image_buffer, composite_set, error,
                              &tile_buffer, &retained_buffer)) {
-        cleanup();
         return false;
     }
     CompositePushConstants composite_push{
@@ -1734,24 +1862,25 @@ bool VulkanForwardPipeline::render_float_retained(const gaussian_cloud &cloud, c
                          {composite, composite_set, &composite_push, tile_cols, tile_rows}}, error, &retained_buffer) ||
         !transfer_buffer(context.device(), projected_buffer, projected.data(), projected_size, false, error) ||
         !transfer_buffer(context.device(), tile_buffer, tile_words.data(), tile_size, false, error)) {
-        cleanup();
         return false;
     }
 
     std::vector<float> pixels(pixel_count * 4);
     std::vector<std::uint32_t> retained_states(
-        static_cast<std::size_t>(retained_size / sizeof(std::uint32_t)));
+        rgb ? static_cast<std::size_t>(retained_size / sizeof(std::uint32_t)) : 0);
     if (!transfer_buffer(context.device(), image_buffer, pixels.data(), image_size, false, error) ||
         (retained_states.size() != 0 &&
          !transfer_buffer(context.device(), retained_buffer, retained_states.data(),
                           retained_size, false, error))) {
-        cleanup();
         return false;
     }
-    cleanup();
-    for (std::size_t i = 0; i < pixel_count; ++i)
-        for (int c = 0; c < 3; ++c)
-            rgb[i * 3 + c] = pixels[i * 4 + c];
+    if (rgb) {
+        for (std::size_t i = 0; i < pixel_count; ++i)
+            for (int c = 0; c < 3; ++c)
+                (*rgb)[i * 3 + c] = pixels[i * 4 + c];
+    } else if (total_buckets) {
+        retained.bucket_token = bucket_token_ = std::make_shared<const int>(0);
+    }
     retained.tile_max_contributor.assign(tile_count, 0u);
     retained.contributors.assign((cam.height + 1u) / 2u * 2ull * cam.width, 0u);
     for (std::size_t i = 0; i < pixel_count; ++i) {

@@ -131,6 +131,31 @@ void test_camera_batches() {
     for (const auto &step : trainer.history()) assert(step.views == 1);
 }
 
+void test_camera_lookahead() {
+    auto dataset = dataset_fixture(6);
+    dataset.schedule.resolution_scales = {2.0};
+    dataset.schedule.settings[1].resolution_index = 1;
+    TrainingConfig config;
+    config.iterations = 6;
+    std::string error;
+    Trainer serial, overlapped;
+    config.prepare_next_view = false;
+    assert(serial.initialize(dataset, model_fixture(), config, error));
+    config.prepare_next_view = true;
+    assert(overlapped.initialize(dataset, model_fixture(), config, error));
+    for (int iteration = 1; iteration < config.iterations; ++iteration) {
+        assert(serial.run_iteration(iteration, error));
+        assert(overlapped.run_iteration(iteration, error));
+        assert(serial.history().back().views == 2);
+        const auto &stats = serial.history().back();
+        assert(stats.submit_ms > 0 && stats.update_ms >= stats.submit_ms);
+        assert(stats.forward_ms > 0 && stats.backward_ms > 0 && stats.optimizer_ms > 0);
+        assert(serial.history().back().loss == overlapped.history().back().loss);
+        assert(serial.state().model.raw_dc == overlapped.state().model.raw_dc);
+        assert(serial.state().model.raw_scale == overlapped.state().model.raw_scale);
+    }
+}
+
 void test_frequency_dimensions() {
     TrainingConfig config;
     config.iterations = 4;
@@ -430,6 +455,7 @@ int main() {
     test_camera_pose_conversion();
     test_initialize_rejects_empty_dataset();
     test_camera_batches();
+    test_camera_lookahead();
     {
         auto dataset = dataset_fixture(10);
         dataset.eval_camera_count = 3;

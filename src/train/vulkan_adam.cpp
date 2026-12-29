@@ -13,19 +13,15 @@ struct Push {
     float beta1, beta2, correction1, correction2_sqrt, epsilon, threshold;
     float xyz_lr, dc_lr, opacity_lr, scale_lr, rotation_lr, sh_lr;
     float scale_penalty, entropy, cutoff, limit;
+    Word read_base, write_base, fallback;
 };
 
-// Matching std430 records in adam.comp. Only the four byte fields are packed.
-struct Input {
-    float parameter, gradient, first, second;
-    Word packed, enabled;
-    float entropy_inverse_counts;
-};
+// Matching std430 state in adam.comp, including the raw SH code and exponent.
 struct Output {
     float parameter, first, second;
     Word packed, flags;
 };
-static_assert(sizeof(Input) == 28 && sizeof(Output) == 20);
+static_assert(sizeof(Output) == 20);
 
 Word pack(const AdamElementState &m) {
     return m.first_moment_e4m3 | (Word(m.root_moment_e4m3) << 8) |
@@ -46,6 +42,8 @@ void refresh(gaussian_cloud &model, std::size_t i) {
 } // namespace
 
 bool VulkanAdam::initialize(VulkanContext &context, std::string &error) {
+    batches_.clear();
+    reused_batches_ = 0;
     return pipeline_.initialize(context, "adam.comp.spv", sizeof(Push), error);
 }
 
@@ -53,6 +51,7 @@ bool VulkanAdam::update(TrainingModelState &state,
                         const std::vector<GaussianParameterGradient> &gradient,
                         std::uint64_t iteration, std::uint64_t total_iterations, int sh_degree,
                         const AdamConfig &c, std::string &error) {
+    reused_batches_ = 0;
     float xyz_lr, scale_lr, rotation_lr;
     if (!prepare_adam_update(state, gradient, iteration, total_iterations, sh_degree, c,
                              xyz_lr, scale_lr, rotation_lr, error)) return false;
@@ -65,16 +64,26 @@ bool VulkanAdam::update(TrainingModelState &state,
               c.epsilon, c.sparse_gradient_threshold, xyz_lr, c.dc_learning_rate,
               c.opacity_learning_rate, scale_lr, rotation_lr, c.sh_rest_learning_rate,
               c.scale_regularization, c.opacity_entropy_weight,
-              c.entropy_probability_cutoff, c.normalized_penalty_limit};
+              c.entropy_probability_cutoff, c.normalized_penalty_limit, 0, 0, 0};
 
     // Keep each dispatch within Vulkan's minimum 65535 groups and 128 MiB per buffer.
     constexpr Word batch = 32 * 1024;
-    std::vector<Word> input, output;
+    const auto count = (gradient.size() + batch - 1) / batch;
+    if (count < batches_.size()) release_resident(pipeline_, count);
+    batches_.resize(count);
+    std::vector<Word> input;
+    bool fallback = false;
     for (std::size_t base = 0; base < gradient.size(); base += batch) {
         push.base = Word(base);
         push.count = std::min<std::size_t>(batch, gradient.size() - base);
-        input.resize(push.count * components * sizeof(Input) / sizeof(Word));
-        output.resize(push.count * components * sizeof(Output) / sizeof(Word));
+        const auto batch_index = base / batch;
+        auto &cache = batches_[batch_index];
+        auto &output = cache.mirror;
+        const Word elements = push.count * components;
+        input.resize(elements + 2 * push.count);
+        bool seed = !cache.resident || output.size() != elements * 5;
+        cache.resident = false; // Failed dispatches must never reuse a partially changed mirror.
+        output.resize(elements * 5);
         auto transfer = [&](bool upload) {
             for (Word lane = 0; lane < push.count; ++lane) {
                 const auto i = base + lane;
@@ -82,12 +91,22 @@ bool VulkanAdam::update(TrainingModelState &state,
                 auto &p = model.items[i].position;
                 const auto &d = gradient[i];
                 Word index = lane;
-                auto element = [&](float &value, float grad, AdamElementState &m) {
+                if (upload) {
+                    input[elements + 2 * lane] = Word(d.render_mask);
+                    std::memcpy(&input[elements + 2 * lane + 1], &d.entropy_inverse_counts, sizeof(float));
+                }
+                auto element = [&](float &value, float grad, AdamElementState &m, Word exponent = 0) {
                     Output result{};
                     if (upload) {
-                        Input src{value, grad, m.first_moment, m.second_moment, pack(m),
-                                  Word(m.active) | (Word(d.render_mask) << 1), d.entropy_inverse_counts};
-                        std::memcpy(input.data() + index * (sizeof(Input) / sizeof(Word)),  &src, sizeof(src));
+                        std::memcpy(&input[index], &grad, sizeof(float));
+                        // Host state is publicly mutable, even without a step or size change.
+                        const Output src{value, m.first_moment, m.second_moment, pack(m),
+                                         Word(m.active) | (Word(m.updated) << 1) | (exponent << 8)};
+                        auto *previous = output.data() + index * 5;
+                        if (seed || std::memcmp(previous, &src, sizeof(src)) != 0) {
+                            seed = true;
+                            std::memcpy(previous, &src, sizeof(src));
+                        }
                     } else {
                         std::memcpy(&result, output.data() + index * 5, sizeof(result));
                         value = result.parameter;
@@ -140,9 +159,9 @@ bool VulkanAdam::update(TrainingModelState &state,
                         }
                         auto &code = model.sh_rest[i][k];
                         auto &exponent = model.sh_rest_exponent[i / 32][k];
-                        float value = upload ? std::ldexp(float(code), exponent) : 0.f;
-                        const auto flags = element(value, d.sh_rest[k], a.sh_rest[k]);
-                        if (!upload && !(flags & 4u)) {
+                        float value = float(code);
+                        const auto flags = element(value, d.sh_rest[k], a.sh_rest[k], std::uint8_t(exponent));
+                        if (!upload) {
                             code = std::int8_t(value);
                             exponent = std::int8_t(flags >> 8);
                         }
@@ -152,8 +171,29 @@ bool VulkanAdam::update(TrainingModelState &state,
             }
         };
         transfer(true);
-        if (!dispatch_words(pipeline_, input, output, &push, ((push.count + 31) / 32) * components,
-                            error)) return false;
+        const Word groups = ((push.count + 31) / 32) * components;
+        if (!fallback) {
+            push.read_base = cache.second ? elements : 0;
+            push.write_base = cache.second ? 0 : elements;
+            if (dispatch_resident(pipeline_, batch_index, input, seed ? &output : nullptr,
+                                  output, !cache.second, &push, groups, error, fallback)) {
+                cache.second = !cache.second;
+                cache.resident = true;
+                if (!seed) ++reused_batches_;
+            } else {
+                if (!fallback) return false;
+                release_resident(pipeline_, batch_index);
+                for (auto j = batch_index; j < count; ++j) batches_[j].resident = false;
+            }
+        }
+        if (fallback) {
+            // Keep the original host-backed Vulkan path on memory-constrained devices.
+            push.fallback = 1;
+            push.read_base = Word(input.size());
+            push.write_base = 0;
+            input.insert(input.end(), output.begin(), output.end());
+            if (!dispatch_words(pipeline_, input, output, &push, groups, error)) return false;
+        }
         transfer(false);
     }
     state.adam_step = step;

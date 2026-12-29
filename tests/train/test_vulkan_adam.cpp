@@ -258,6 +258,78 @@ void shared_root_oracle(VulkanAdam &optimizer) {
           "SH parameter must use upstream stochastic signed-byte rounding");
 }
 
+void residency(VulkanAdam &optimizer) {
+    gaussian_cloud model;
+    constexpr int n = 33;
+    model.items.resize(n);
+    model.raw_dc.resize(n);
+    model.raw_opacity.resize(n);
+    model.raw_scale.resize(n);
+    model.raw_rotation.resize(n, {1, 0, 0, 0});
+    model.sh_rest.resize(n);
+    model.sh_rest_exponent.resize(2);
+    TrainingModelState state;
+    std::string error;
+    check(initialize_adam_state(model, state, error), error);
+    std::vector<GaussianParameterGradient> gradients(n);
+    gradients.back().position.x = 0.25f;
+    gradients.back().sh_rest[0] = 0.25f;
+    auto advance = [&](bool reuse) {
+        auto reference = state;
+        auto step = state.adam_step + 1;
+        check(adam_update(reference, gradients, step, 10, 1, {}, error), error);
+        check(optimizer.update(state, gradients, step, 10, 1, {}, error), error);
+        check(optimizer.reused_batches() == (reuse ? 1u : 0u), "unexpected resident state reuse");
+        near(reference.model.items.back().position.x, state.model.items.back().position.x);
+        compare(reference.adam.back().position[0], state.adam.back().position[0]);
+        check(reference.model.sh_rest == state.model.sh_rest &&
+              reference.model.sh_rest_exponent == state.model.sh_rest_exponent, "resident SH mismatch");
+    };
+    advance(false);
+    auto checkpoint = state;
+    advance(true);
+    advance(true);
+    state.model.items.back().position.x += 1.f;
+    advance(false);
+    state.adam.back().position[0] = {};
+    advance(false);
+    state.model.sh_rest_exponent.back()[0] = -3;
+    state.model.sh_rest.back()[0] = 7;
+    advance(false);
+    state = checkpoint;
+    advance(false);
+    advance(true);
+}
+
+void resize_batches(VulkanAdam &optimizer) {
+    constexpr std::size_t batch = 32 * 1024;
+    TrainingModelState state;
+    std::vector<GaussianParameterGradient> gradients;
+    std::string error;
+    auto advance = [&](std::size_t n, std::size_t reused) {
+        auto &model = state.model;
+        model.items.resize(n);
+        model.raw_dc.resize(n);
+        model.raw_opacity.resize(n);
+        model.raw_scale.resize(n);
+        model.raw_rotation.resize(n, {1, 0, 0, 0});
+        state.adam.resize(n);
+        gradients.resize(n);
+        gradients.back().position.x = 0.25f;
+        const auto before = model.items.back().position.x;
+        check(optimizer.update(state, gradients, state.adam_step + 1, 6, 0, {}, error), error);
+        check(optimizer.reused_batches() == reused, "unexpected batch reuse after resize");
+        check(model.items.back().position.x < before && state.adam.back().position[0].updated,
+              "tail update missing");
+    };
+    advance(batch + 1, 0);
+    advance(batch + 1, 2);
+    advance(batch + 2, 1);
+    advance(batch, 1);
+    advance(batch + 1, 1);
+    advance(batch + 1, 2);
+}
+
 void parity(VulkanAdam &optimizer, AdamConfig config) {
     constexpr int n = 35; // Full block and a nonuniform tail.
     gaussian_cloud model;
@@ -359,6 +431,8 @@ int main() {
     }
     VulkanAdam optimizer;
     check(optimizer.initialize(context, error), error);
+    residency(optimizer);
+    resize_batches(optimizer);
     rounding(optimizer);
     shared_root_oracle(optimizer);
     AdamConfig config;

@@ -2,16 +2,46 @@
 
 InstantGS is an experimental C++17/Vulkan compute implementation of a Gaussian-splat trainer with a native CLI, a CPU PLY reference renderer, and a local browser WebGL2 viewer. Its PLY and COLMAP support is useful now, but the trainer is **not a validated faithful port** of the original training pipeline. Kernel arithmetic, random streams, camera batches, training metrics, structure decisions, checkpoint continuation, and GPU performance still need independent reference comparisons.
 
-The upstream Python/CUDA sources were moved out of the active source tree into `build/legacy.G8Vp9X/` and remain recoverable in Git history at `e2a14b9`. The CMake build does not use them. The temporary directory preserves a local copy; it is not a stable release path.
+## Training backends
 
-## Requirements
+Choose one backend explicitly with `python3 backend.py train DATASET --backend MODE --model-path OUT`. This standard-library launcher does not try a different backend after a failure. The selected device is printed at startup. The CUDA implementation was restored from `e2a14b9` under [`cuda/`](cuda/README.md); CMake and native CI do not import Python or build CUDA.
+
+| Mode | Required hardware/runtime | Build | Speed and limitations |
+|---|---|---|---|
+| `cpu` | CPU and a software Vulkan ICD such as Mesa Lavapipe (`mesa-vulkan-drivers` on Ubuntu) | CMake with `-DINSTANTGS_REQUIRE_VULKAN=ON` | Slow reference training via software Vulkan, **not** a native CPU trainer. |
+| `vulkan` | Integrated or discrete GPU with a hardware Vulkan compute driver | Same CMake build | Prefers a compatible discrete GPU, then an integrated GPU. Rejects software devices. Physical GPU speed unmeasured here. |
+| `cuda` | Linux, NVIDIA compute capability **8.0+**, CUDA PyTorch and matching NVCC (toolkit 12.3+) | [Headless setup](cuda/README.md): `cd cuda && python setup.py build_ext --inplace` | Upstream GPU kernels; no graphics ICD or `/dev/dri` needed. Tesla T4 (`sm_75`) is unsupported. CUDA throughput not measured here. |
+
+### Bicycle: same split and output layout
+
+Run from the repository root. Use a new or empty output directory for each run. Change `MODE` to compare devices, keeping the same dataset, image level and iteration count. For Colab, open [`cuda/colab_bicycle.ipynb`](cuda/colab_bicycle.ipynb) on a compatible GPU. It fetches just the selected Bicycle images and sparse model from the Mip-NeRF 360 archive.
+
+```sh
+MODE=cpu  # or vulkan, cuda
+OUT=output/bicycle-$MODE
+python3 backend.py train data/mipnerf360/bicycle --backend "$MODE" \
+  --images images_8 --iterations 1000 --model-path "$OUT" --eval --export-images
+python3 cuda/validate_outputs.py "$OUT" --iterations 1000
+```
+
+The launcher looks for `build/instantgs` (`.exe` on Windows); pass `--binary PATH` for another native build. The native `train` and `full-eval` commands accept `--backend cpu|vulkan` directly without Python. Omitting it from those native commands preserves the existing first-compatible-device selection, which may use software Vulkan. The shared launcher requires a mode; there is no implicit `auto`.
+
+For Windows profiling, set `$env:INSTANTGS_PROFILE = "1"` in PowerShell before launching native training. Check the startup device name. Each `[TRAIN_PROFILE]` line reports one update in milliseconds, excluding checkpoint writes. `submitWaitMs` measures host time submitting and waiting for Vulkan work **within** the stage times; it is not GPU utilization. `otherMs` includes gradient accumulation, statistics and densification. `bufferMiB` is the total live Vulkan buffer allocation, and `deviceLocalMiB` is the subset using device-local memory. On integrated GPUs this can be shared RAM, not dedicated VRAM. Neither reports physical residency. Compare several updates away from checkpoints at similar Gaussian counts and resolutions. Remove the setting with `Remove-Item Env:INSTANTGS_PROFILE`.
+
+Both trainers use `N−1` updates for a fresh `--iterations N` run. `--eval` holds out every eighth view starting with the first sorted camera stem. `--export-images` implies `--eval`. At 1,000 iterations compare:
+
+- `point_cloud/iteration_1000/point_cloud.ply`: binary little-endian Gaussian PLY. Both support packed SH-rest codes with per-32-vertex exponent blocks. Native optimizer sidecars are not portable to CUDA.
+- `results.json` → `ours_1000` → `PSNR` and `SSIM`. CUDA evaluates the saved PLY without LPIPS downloads. Native training evaluates its final model. These are comparable outputs, not a guarantee of numerical parity.
+- `test/ours_1000/{gt,renders}/00000.png` and subsequent pairs in held-out order. Compare the same index and check the ground truth. CUDA's root `cameras.json` and per-view keys differ from the native viewer manifest and keys. The validator checks file structure, reported scores and paired frame dimensions, not image quality.
+
+## Native requirements
 
 - CMake 3.16+
 - GCC, Clang, or MSVC with C++17 support
 - PNG and JPEG development libraries
 - Node.js 18+ for the web viewer's local server/parser tests
 - Vulkan headers/loader, a working Vulkan compute device, and `glslangValidator` (or `glslang`) for native training
-- A Vulkan-capable browser for the WebGL2 viewer
+- A WebGL2-capable browser for the viewer
 
 Configure Vulkan explicitly for trainer/release builds:
 
@@ -22,7 +52,7 @@ cmake --build build --parallel
 node web/test_parser.mjs
 ```
 
-For portable CPU renderer/core tests only, configure with `-DINSTANTGS_BUILD_VULKAN=OFF`. The build embeds compiled SPIR-V in the executable. Training never silently falls back to CPU. Local tests here used Mesa lavapipe, which does not establish physical-GPU correctness or performance.
+For the standalone **native CPU reference renderer** and core tests only, configure a separate build with `cmake -S . -B build/cpu -DINSTANTGS_BUILD_VULKAN=OFF`. This build cannot train. The Vulkan build embeds compiled SPIR-V in the executable. Local tests here used Mesa lavapipe, which does not establish physical-GPU correctness or performance.
 
 ## CI build artifacts
 
@@ -53,7 +83,7 @@ Each row uses three fresh processes after one warm-up. Time includes startup, tr
 ## Training
 
 ```sh
-./build/instantgs train DATASET_ROOT --images images --iterations 1000 \
+./build/instantgs train DATASET_ROOT --backend vulkan --images images --iterations 1000 \
   --model-path output/scene --eval
 ```
 
@@ -79,12 +109,14 @@ Scheduled structure statistics require at least 8×8 pixels and each sampled res
 
 A two-iteration run of the local Mip-NeRF 360 Stump scene (`images_8`, 125 cameras, 32,049 initial Gaussians) completed on lavapipe and wrote an iteration-2 checkpoint. A separate 100-iteration attempt was stopped after remaining CPU-bound for minutes without output. This is a basic real-scene smoke, not a benchmark result. The original 1000/1600-step preset completion above was verified only on a tiny synthetic scene.
 
-No independent CUDA-golden comparison has verified projection/compositing, the full 11-component backward gradient, Adam moments/rounding, losses, structure/probe decisions, or training quality. The retained bucket queue and optimizer-prune scorer are Vulkan implementations with passing local tests, not proof of parity. The native training loop still has CPU-side orchestration/loss/structure/gather work. No physical Vulkan GPU or Khronos validation layers were available.
+No independent CUDA-golden comparison has verified projection/compositing, the full 11-component backward gradient, Adam moments/rounding, losses, structure/probe decisions, or training quality. The retained bucket queue and optimizer-prune scorer are Vulkan implementations with passing local tests, not proof of parity. On hardware Vulkan devices the trainer computes L1, L2 and DSSIM loss gradients for all RGB channels in parallel. Software Vulkan uses the CPU loss reference. Both paths compute retained backward gradients with one lane per tile pixel and reuse command pools and scratch buffers. While a view runs, a CPU worker packs and sorts the next view in its batch.
+
+Adam keeps active Gaussian parameters and moments in double-buffered device-local storage when available. The trainer still reads updates back for CPU-side sorting, structure statistics, densification and checkpoints. Host edits and resized batches can require a fresh upload. If device-local allocation fails, Adam uses host-visible storage with Vulkan compute. No physical Vulkan GPU or Khronos validation layers were available.
 
 ## Rendering
 
 ```sh
-./build/instantgs render model.ply render.png --width 1600 --height 900 --fov 55
+./build/instantgs render model.ply render.png --backend cpu --width 1600 --height 900 --fov 55
 ```
 
 This is a fitted-camera CPU reference renderer, not the training renderer. Native binary little-endian Gaussian PLY read/write preserves raw DC, opacity, log-scale, quaternion, packed SH-rest and exponent data. ASCII PLY is unsupported.
@@ -99,6 +131,7 @@ Open `http://127.0.0.1:8137/` and select a PLY. Loading stays in the browser; it
 
 ## Source layout
 
+- `cuda/`: isolated Python/CUDA training, evaluation, setup, and Colab example.
 - `src/setup/`: binary COLMAP loading, camera metadata, point cloud, split and image loading.
 - `src/train/`: schedules, losses, Vulkan rendering/backward, Adam, EMA, densification, checkpointing and evaluation.
 - `src/render/`: PLY/image I/O, CPU reference rendering and CLI.

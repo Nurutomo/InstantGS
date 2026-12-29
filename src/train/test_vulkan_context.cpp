@@ -57,6 +57,14 @@ void check_tile_bins(instantgs::VulkanForwardPipeline &pipeline) {
     assert(blue[2] > blue[0]);
     assert(pixel(48, 16)[0] == 0 && pixel(48, 16)[1] == 0 && pixel(48, 16)[2] == 0);
     assert(pipeline.binning_emit.pipeline != VK_NULL_HANDLE);
+    const auto pool = pipeline.projection.command_pool;
+    const auto storage = pipeline.projection.scratch[0].memory;
+    assert(pool && storage);
+    rgb_image repeated_frame;
+    assert(pipeline.run(cloud, cam, repeated_frame, error));
+    assert(repeated_frame.rgb == image.rgb);
+    assert(pipeline.projection.command_pool == pool);
+    assert(pipeline.projection.scratch[0].memory == storage);
     {
         std::vector<instantgs::ProjectedSplat> projected;
         assert(pipeline.project(cloud, cam, 0, projected, error));
@@ -681,6 +689,44 @@ void test_retained_reverse_buckets(instantgs::VulkanContext &context) {
     for (const auto &g : grad) assert(g.color_b == 0 && g.opacity == 0);
 }
 
+void test_retained_pixel_order(instantgs::VulkanContext &context) {
+    instantgs::VulkanCompositeBackward backward;
+    std::string error;
+    assert(backward.initialize(context, error));
+    instantgs::VulkanForwardRetainedState s;
+    s.width = 17; s.height = 8;
+    s.tile_cols = 2; s.tile_rows = 1;
+    s.background = v3(0, 0, 0);
+    s.tile_index_offset = 6;
+    s.tile_words = {0, 1, 0, 1, 1, 1, 128, 128};
+    s.total_buckets = 2;
+    s.bucket_states.resize(512);
+    s.tile_max_contributor = {1, 1};
+    constexpr unsigned pixels = 17 * 8;
+    s.contributors.assign(pixels, 1u | (0x5400u << 17)); // exit T=64
+    s.image_chw.resize(3 * pixels);
+    std::vector<instantgs::ForwardGaussian> splats(129);
+    auto &g = splats.back();
+    g.visible = 1;
+    g.mean_x = g.mean_y = 0.5f;
+    g.opacity = 0.5f;
+    g.color_b = 1;
+    s.projected.resize(splats.size());
+    std::vector<float> d(3 * pixels, 1.0f);
+    // Tiny terms between opposite large terms disappear only in row-major order.
+    d[0] = 512; d[7 * 17 + 15] = -512;
+    for (unsigned i = 1; i < 7 * 17 + 15; ++i) d[i] = 1.0f / 65536;
+    std::vector<instantgs::ProjectedGradient> grad;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        assert(backward.run_retained(splats, 17, 8, s.background, d, s, grad, error));
+        assert(backward.processed_buckets == 2);
+        const auto &v = grad.back();
+        assert(v.color_r == 0.5f + 3.5f / 65536);
+        assert(v.color_g == 68 && v.color_b == 68 && v.opacity == 136);
+        assert(v.conic_a == -2992 && v.conic_b == -1904 && v.conic_c == -595);
+    }
+}
+
 int test_vulkan_or_visible_cpu_fallback() {
     instantgs::VulkanContext context;
     std::string error;
@@ -697,6 +743,7 @@ int test_vulkan_or_visible_cpu_fallback() {
     assert(context.compute_queue() != VK_NULL_HANDLE);
     test_composite_backward(context);
     test_retained_reverse_buckets(context);
+    test_retained_pixel_order(context);
 
     assert(pipeline.initialize(context, error));
     const bool fallback = pipeline.using_cpu_fallback();
@@ -885,6 +932,25 @@ int test_vulkan_or_visible_cpu_fallback() {
         assert((retained.contributors[3] & 0x1ffffu) == 17);
         assert(pipeline.backward_parameters_retained(stack, cam, 0, retained, center_gradient, retained_gradient, error));
         assert(retained_gradient[16].dc.x > 0);
+        const auto expected = retained_gradient;
+        instantgs::VulkanForwardRetainedState device_view;
+        assert(pipeline.render_training_view(stack, cam, 0, device_view, error, 1.0f, nullptr));
+        assert(pipeline.composite.scratch[1].usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        assert(context.local_bytes >= pipeline.composite.scratch[1].size);
+        assert(context.allocated_bytes >= context.local_bytes);
+        assert(device_view.bucket_states.empty() && device_view.image_chw == retained.image_chw);
+        assert(pipeline.backward_parameters_retained(stack, cam, 0, device_view, center_gradient, retained_gradient, error));
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            assert(expected[i].dc.x == retained_gradient[i].dc.x);
+            assert(expected[i].opacity_logit == retained_gradient[i].opacity_logit);
+        }
+        // Training borrows projection storage instead of uploading another 14 floats per splat.
+        assert(pipeline.composite_backward.pipeline.scratch[0].size < stack.items.size() * 14 * sizeof(float));
+        assert(pipeline.project(stack, cam, projected, error));
+        assert(!pipeline.backward_parameters_retained(stack, cam, 0, device_view, center_gradient, retained_gradient, error));
+        assert(pipeline.render_training_view(stack, cam, 0, device_view, error, 1.0f, nullptr));
+        assert(pipeline.render_float(stack, cam, 0, retained_image, error));
+        assert(!pipeline.backward_parameters_retained(stack, cam, 0, device_view, center_gradient, retained_gradient, error));
         retained.tile_words.push_back(0);
         assert(!pipeline.backward_parameters_retained(stack, cam, 0, retained, center_gradient, retained_gradient, error));
         gaussian_cloud empty;
@@ -939,6 +1005,22 @@ int test_vulkan_or_visible_cpu_fallback() {
 } // namespace
 
 int main() {
+    using instantgs::Backend;
+    using instantgs::matches_backend;
+    using instantgs::device_priority;
+    assert(device_priority(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) >
+           device_priority(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU));
+    assert(device_priority(Backend::Default, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ==
+           device_priority(Backend::Default, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU));
+    assert(matches_backend(Backend::Default, VK_PHYSICAL_DEVICE_TYPE_CPU, "llvmpipe"));
+    assert(matches_backend(Backend::Cpu, VK_PHYSICAL_DEVICE_TYPE_CPU, "software"));
+    assert(!matches_backend(Backend::Cpu, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, "GPU"));
+    assert(!matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_CPU, "software"));
+    assert(!matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "Mesa LLVMpipe"));
+    assert(!matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, "LavaPipe"));
+    assert(!matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU, "virtual"));
+    assert(matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, "GPU"));
+    assert(matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "GPU"));
     test_no_device_falls_back_to_cpu();
     return test_vulkan_or_visible_cpu_fallback();
 }

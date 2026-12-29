@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -97,10 +98,16 @@ void check_combined_gradient() {
     assert(instantgs::loss_gradient_l1_dssim_l2(
         rendered, target_rgb8, width, height, weights, gradient, error));
     assert(gradient.size() == rendered.size());
+    float fused_loss = 0.0f;
+    std::vector<float> fused_gradient;
+    assert(instantgs::loss_gradient_l1_dssim_l2(
+        rendered, target_rgb8, width, height, weights, fused_gradient, error, &fused_loss));
+    assert(fused_gradient == gradient);
     float implementation_loss = 0.0f;
     std::string value_error;
     assert(instantgs::loss_value_l1_dssim_l2(
         rendered, target_rgb8, width, height, weights, implementation_loss, value_error));
+    assert(fused_loss == implementation_loss);
     assert(std::fabs(implementation_loss - scalar_loss(rendered, target, width, height, weights)) < 2e-6);
     // Use a central difference with double-precision scalar-loss accumulation.
     const float epsilon = 1e-4f;
@@ -127,6 +134,24 @@ void check_pixel_gradient_scale() {
     assert(instantgs::pixel_gradient_scale(640000) == 2048.0f);
 }
 
+void check_half_buffer_avx2_parity() {
+    std::vector<float> values(8193);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(i * 2654435761u);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        values[i] = std::isfinite(value) ? value : static_cast<float>(static_cast<int>(i % 101) - 50) / 37.0f;
+    }
+    for (float value : {0.0f, -0.0f, 0x1p-24f, -0x1p-25f, 65504.0f, 65520.0f,
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) values.push_back(value);
+    auto expected = values;
+    for (float &value : expected) value = instantgs::round_to_half(value);
+    instantgs::round_to_half_inplace(values);
+    assert(std::memcmp(values.data(), expected.data(), values.size() * sizeof(float)) == 0);
+}
+
 void check_half_rounding() {
     assert(instantgs::round_to_half(0.0f) == 0.0f);
     assert(instantgs::round_to_half(1.0f) == 1.0f);
@@ -138,6 +163,13 @@ void check_half_rounding() {
     assert(instantgs::round_to_half(1.0009765625f) == 1.0009765625f);
     assert(instantgs::round_to_half(1.00048828125f) == 1.0f);
     assert(std::isinf(instantgs::round_to_half(1.0e30f)));
+    assert(instantgs::round_to_half(65504.0f) == 65504.0f);
+    assert(std::isinf(instantgs::round_to_half(65520.0f)));
+    assert(instantgs::round_to_half(0x1p-25f) == 0.0f);
+    assert(std::signbit(instantgs::round_to_half(-0x1p-26f)));
+    assert(instantgs::round_to_half(3 * 0x1p-25f) == 0x1p-23f);
+    assert(instantgs::round_to_half(0x1p-14f - 0x1p-25f) == 0x1p-14f);
+    assert(instantgs::round_to_half(2.0f - 0x1p-11f) == 2.0f);
 }
 
 int main() {
@@ -145,6 +177,7 @@ int main() {
     using instantgs::loss_gradient_l1_dssim_l2;
     check_pixel_gradient_scale();
     check_half_rounding();
+    check_half_buffer_avx2_parity();
     std::string error;
     std::vector<float> rendered(2 * 2 * 3, 0.6f);
     std::vector<std::uint8_t> target(2 * 2 * 3, 128);

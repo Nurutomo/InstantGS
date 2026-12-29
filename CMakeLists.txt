@@ -88,6 +88,7 @@ if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
       src/train/vulkan_forward.cpp
       src/train/tile_walk_reference.cpp
       src/train/vulkan_adam.cpp
+      src/train/vulkan_loss.cpp
       src/train/vulkan_prune.cpp
       src/train/structure_stats.cpp
       src/train/training_loop.cpp
@@ -95,7 +96,8 @@ if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
       src/train/evaluate.cpp
   )
   target_include_directories(instantgs_vulkan PUBLIC src/train src/render)
-  target_link_libraries(instantgs_vulkan PUBLIC Vulkan::Vulkan instantgs_render instantgs_train)
+  find_package(Threads REQUIRED)
+  target_link_libraries(instantgs_vulkan PUBLIC Vulkan::Vulkan instantgs_render instantgs_train Threads::Threads)
   target_include_directories(instantgs_vulkan PRIVATE "${CMAKE_BINARY_DIR}/shaders")
   if(MSVC)
     target_compile_options(instantgs_vulkan PRIVATE /W4)
@@ -107,6 +109,7 @@ endif()
 set(INSTANTGS_SHADER_SOURCES
     src/train/shaders/adam.comp
     src/train/shaders/ema.comp
+    src/train/shaders/loss.comp
     src/train/shaders/optimizer_prune.comp
     src/train/shaders/forward_project.comp
     src/train/shaders/forward_binning.comp
@@ -195,7 +198,7 @@ if(BUILD_TESTING)
   set_tests_properties(full_eval_metrics_only_options PROPERTIES PASS_REGULAR_EXPRESSION "Unknown benchmark scene")
 
   if(TARGET instantgs_vulkan)
-    foreach(name IN ITEMS vulkan_adam structure_stats)
+    foreach(name IN ITEMS vulkan_adam vulkan_loss structure_stats)
       add_executable(test_${name} tests/train/test_${name}.cpp)
       target_link_libraries(test_${name} PRIVATE instantgs_vulkan)
       add_test(NAME ${name} COMMAND test_${name})
@@ -227,7 +230,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_sh_convergence PRIVATE instantgs_vulkan)
     target_compile_definitions(test_sh_convergence PRIVATE INSTANTGS_TEST_SH_CONVERGENCE=1)
     add_test(NAME sh_convergence COMMAND test_sh_convergence)
-    set_tests_properties(vulkan_adam vulkan_context training_loop evaluation sh_convergence
+    set_tests_properties(vulkan_adam vulkan_loss vulkan_context training_loop evaluation sh_convergence
                          PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()

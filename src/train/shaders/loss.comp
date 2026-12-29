@@ -1,0 +1,90 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { float data[]; };
+layout(std430, binding = 1) writeonly buffer Output { float result[]; };
+layout(push_constant) uniform Push {
+    int width, height, firstRow, rows, inputRow, planeSize;
+    float l1, dssim, l2, c1, c2, l1Scale, ssimScale, l2Scale;
+    uint report;
+} pc;
+
+// Each 16x8 tile needs an extra ring of window centers for the SSIM adjoint.
+struct Window { vec2 mean; float dmean, dvar, dcov, ssim; };
+shared Window windows[180];
+shared float losses[128];
+
+bool inside(ivec2 p) {
+    return p.x >= 0 && p.y >= 0 && p.x < pc.width && p.y < pc.height;
+}
+vec2 pairAt(ivec2 p) {
+    int i = 2 * int(gl_WorkGroupID.y) * pc.planeSize + (p.y - pc.inputRow) * pc.width + p.x;
+    return vec2(data[i], data[pc.planeSize + i]);
+}
+float tap(int i) { return i == 0 ? 0.384397341753 : 0.307801329123; }
+
+Window windowAt(ivec2 center) {
+    precise vec2 mean = vec2(0), second = vec2(0);
+    precise float crossMoment = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 p = center + ivec2(x, y);
+            if (!inside(p)) continue;
+            vec2 ab = pairAt(p);
+            float w = tap(y) * tap(x);
+            mean += w * ab;
+            second += w * ab * ab;
+            crossMoment += w * ab.x * ab.y;
+        }
+    }
+    precise vec2 variance = second - mean * mean;
+    precise float A = mean.x * mean.x + mean.y * mean.y + pc.c1;
+    precise float B = variance.x + variance.y + pc.c2;
+    precise float C = 2.0 * mean.x * mean.y + pc.c1;
+    precise float D = 2.0 * (crossMoment - mean.x * mean.y) + pc.c2;
+    precise float dmean = 2.0 * mean.y * D / (A * B) - 2.0 * mean.x * C * D / (A * A * B);
+    return Window(mean, dmean, -C * D / (A * B * B), 2.0 * C / (A * B), C * D / (A * B));
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int tile = int(gl_WorkGroupID.x);
+    int cols = (pc.width + 15) / 16;
+    ivec2 origin = ivec2(tile % cols * 16, pc.firstRow + tile / cols * 8);
+    for (int i = lane; i < 180; i += 128) {
+        ivec2 center = origin + ivec2(i % 18, i / 18) - 1;
+        if (inside(center)) windows[i] = windowAt(center);
+    }
+    barrier();
+    ivec2 offset = ivec2(lane % 16, lane / 16);
+    ivec2 p = origin + offset;
+    float loss = 0.0;
+    if (p.x < pc.width && p.y < pc.firstRow + pc.rows) {
+        vec2 ab = pairAt(p);
+        int index = (offset.y + 1) * 18 + offset.x + 1;
+        // Gather in CPU scatter order; each lane owns exactly one gradient.
+        precise float gradient = 0.0;
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                if (!inside(p + ivec2(x, y))) continue;
+                Window w = windows[index + y * 18 + x];
+                float local = w.dmean + 2.0 * (ab.x - w.mean.x) * w.dvar + (ab.y - w.mean.y) * w.dcov;
+                gradient += pc.ssimScale * (tap(y) * tap(x)) * local;
+            }
+        }
+        float diff = ab.x - ab.y;
+        gradient += pc.l1Scale * sign(diff) + pc.l2Scale * diff;
+        result[(int(gl_WorkGroupID.y) * pc.rows + p.y - pc.firstRow) * pc.width + p.x] = gradient;
+        loss = pc.l1 * abs(diff) + pc.l2 * diff * diff + pc.dssim * (1.0 - windows[index].ssim);
+    }
+    if (pc.report != 0u) {
+        losses[lane] = loss;
+        for (int stride = 64; stride > 0; stride /= 2) {
+            barrier();
+            if (lane < stride) losses[lane] += losses[lane + stride];
+        }
+        if (lane == 0) {
+            uint base = uint(pc.width * pc.rows) * gl_NumWorkGroups.y;
+            result[base + gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = losses[0];
+        }
+    }
+}

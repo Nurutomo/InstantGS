@@ -1,6 +1,6 @@
 #version 450
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InputData {
     uint words[];
@@ -15,6 +15,11 @@ layout(std430, set = 0, binding = 1) buffer GradientData {
 layout(std430, set = 0, binding = 2) readonly buffer RetainedState {
     uvec2 states[];
 } retained_state;
+
+// Forward uses four vec4s per splat, with the same first 14 fields as packed input.
+layout(std430, set = 0, binding = 3) readonly buffer Projections {
+    float values[];
+} projections;
 
 layout(push_constant) uniform ImageInfo {
     uint width;
@@ -68,20 +73,20 @@ float pixel_gradient_dot(vec3 color, vec3 gradient, float initial) {
     return round_half(fma(color.b, gradient.b, result));
 }
 
-// Each Gaussian occupies 14 32-bit words at the start of the packed input.
 GaussianProjection load_gaussian(uint index) {
-    uint base = index * 14u;
+    // Binding 3 aliases the packed input for standalone backward calls.
+    uint base = index * (image_info.image_offset == 0u ? 16u : 14u);
     GaussianProjection g;
-    g.mean = vec2(input_float(base), input_float(base + 1u));
-    g.conic_a = input_float(base + 2u);
-    g.conic_b = input_float(base + 3u);
-    g.conic_c = input_float(base + 4u);
-    g.radius = input_float(base + 6u);
-    g.opacity = input_float(base + 7u);
-    g.opacity_factor = input_float(base + 12u);
-    g.raw_opacity = input_float(base + 13u);
-    g.color = vec3(input_float(base + 8u), input_float(base + 9u), input_float(base + 10u));
-    g.visible = input_float(base + 11u) > 0.5;
+    g.mean = vec2(projections.values[base], projections.values[base + 1u]);
+    g.conic_a = projections.values[base + 2u];
+    g.conic_b = projections.values[base + 3u];
+    g.conic_c = projections.values[base + 4u];
+    g.radius = projections.values[base + 6u];
+    g.opacity = projections.values[base + 7u];
+    g.opacity_factor = projections.values[base + 12u];
+    g.raw_opacity = projections.values[base + 13u];
+    g.color = vec3(projections.values[base + 8u], projections.values[base + 9u], projections.values[base + 10u]);
+    g.visible = projections.values[base + 11u] > 0.5;
     return g;
 }
 
@@ -117,7 +122,7 @@ bool evaluate(GaussianProjection g, vec2 sample_position, out float power, out f
     return true;
 }
 
-void accumulate(uint target_index, uint queued_tile, uint queued_step, uint output_base) {
+void accumulate(uint target_index, uint output_base) {
 
     GaussianProjection target = load_gaussian(target_index);
     vec3 background = vec3(image_info.background_r, image_info.background_g,
@@ -132,13 +137,12 @@ void accumulate(uint target_index, uint queued_tile, uint queued_step, uint outp
 
 
     uint offsets = image_info.work_offset;
-    bool queued = image_info.use_retained_state != 0u;
-    uint begin = queued ? 0u : input_data.words[offsets + target_index];
-    uint end = queued ? 1u : input_data.words[offsets + target_index + 1u];
+    uint begin = input_data.words[offsets + target_index];
+    uint end = input_data.words[offsets + target_index + 1u];
     for (uint job = begin; job < end; ++job) {
         uint slot_base = offsets + image_info.gaussian_count + 1u + 2u * job;
-        uint tile = queued ? queued_tile : input_data.words[slot_base];
-        uint target_step = queued ? queued_step : input_data.words[slot_base + 1u];
+        uint tile = input_data.words[slot_base];
+        uint target_step = input_data.words[slot_base + 1u];
         uint pair_count = tile_pair_count(tile);
         uvec2 origin = uvec2(tile % image_info.tile_cols, tile / image_info.tile_cols) * uvec2(16, 8);
         for (uint lane_id = 0; lane_id < 128u; ++lane_id) {
@@ -152,72 +156,31 @@ void accumulate(uint target_index, uint queued_tile, uint queued_step, uint outp
                 input_float(gradient_base + pixel_index),
                 input_float(gradient_base + pixel_count + pixel_index),
                 input_float(gradient_base + 2u * pixel_count + pixel_index));
-            float power_gradient;
-            if (image_info.use_retained_state != 0u) {
-                uint slot = 2u * ((pixel.y >> 1u) * image_info.width + pixel.x) + (pixel.y & 1u);
-                uint contributor = input_data.words[gradient_base + 3u * pixel_count + slot];
-                uint last = contributor & 0x1ffffu;
-                if (target_step >= last) continue;
-                uint next_bucket = (target_step >> image_info.bucket_shift) + 1u;
-                uint bucket_end = next_bucket << image_info.bucket_shift;
-                float T = unpackHalf2x16(contributor >> 17u).x;
-                vec3 behind = round_half3(background);
-                if (last > bucket_end) {
-                    // The next entry is this bucket's exit, including its scaled RGB prefix.
-                    uint lane = (lane_id & ~31u) | ((lane_id << 1u) & 30u) | ((lane_id >> 4u) & 1u);
-                    uvec2 state = retained_state.states[(tile_bucket_base(tile) + next_bucket) * 128u + lane];
-                    vec2 tr = unpackHalf2x16(state.x);
-                    T = tr.x;
-                    vec3 prefix = vec3(tr.y, unpackHalf2x16(state.y));
-                    uint base = image_info.tile_words_offset - 3u * pixel_count + pixel_index;
-                    vec3 rendered = round_half3(vec3(input_float(base), input_float(base + pixel_count),
-                                                     input_float(base + 2u * pixel_count)));
-                    vec3 rest = round_half3(fma(rendered, vec3(128.0), -prefix));
-                    behind = round_half3(rest * round_half(1.0 / T));
+            float T = 128.0;
+            float prefix = 0.0;
+            float suffix_T = 128.0;
+            vec3 suffix_color = vec3(0);
+            for (uint step = 0u; step < pair_count; ++step) {
+                uint group = pair_count - (step & ~15u) >= 16u ? 4u : 2u;
+                if (step % group == 0u && T <= 128.0 / 8192.0) break;
+                GaussianProjection g = load_gaussian(tile_splat_index(tile, pair_count - 1u - step));
+                float power, alpha;
+                if (!evaluate(g, sample_position, power, alpha)) continue;
+                if (step == target_step) {
+                    prefix = T / 128.0;
+                } else if (step > target_step) {
+                    float weight = round_half(suffix_T * alpha);
+                    suffix_color = round_half3(fma(round_half3(g.color), vec3(weight), suffix_color));
+                    suffix_T = round_half(suffix_T - weight);
                 }
-                vec3 dlp = round_half3(image_gradient);
-                float rec = pixel_gradient_dot(behind, dlp, 0.0);
-                for (uint step = min(last, bucket_end); step > target_step + 1u; ) {
-                    --step;
-                    GaussianProjection g = load_gaussian(tile_splat_index(tile, pair_count - 1u - step));
-                    float power, alpha;
-                    if (!evaluate(g, sample_position, power, alpha)) continue;
-                    T = reverse_T(T, alpha);
-                    float difference = pixel_gradient_dot(round_half3(g.color), dlp, -rec);
-                    rec = round_half(fma(alpha, difference, rec));
-                }
-                float weight = round_half(target_alpha * reverse_T(T, target_alpha));
-                float difference = pixel_gradient_dot(round_half3(target.color), dlp, -rec);
-                color_gradient += round_half3(weight * dlp) / 128.0;
-                power_gradient = round_half(weight * difference) / 128.0;
-                opacity_gradient += power_gradient / min(target.opacity, 255.0 / 256.0);
-            } else {
-                float T = 128.0;
-                float prefix = 0.0;
-                float suffix_T = 128.0;
-                vec3 suffix_color = vec3(0);
-                for (uint step = 0u; step < pair_count; ++step) {
-                    uint group = pair_count - (step & ~15u) >= 16u ? 4u : 2u;
-                    if (step % group == 0u && T <= 128.0 / 8192.0) break;
-                    GaussianProjection g = load_gaussian(tile_splat_index(tile, pair_count - 1u - step));
-                    float power, alpha;
-                    if (!evaluate(g, sample_position, power, alpha)) continue;
-                    if (step == target_step) {
-                        prefix = T / 128.0;
-                    } else if (step > target_step) {
-                        float weight = round_half(suffix_T * alpha);
-                        suffix_color = round_half3(fma(round_half3(g.color), vec3(weight), suffix_color));
-                        suffix_T = round_half(suffix_T - weight);
-                    }
-                    T = round_half(T - round_half(T * alpha));
-                }
-                if (prefix == 0.0) continue;
-                suffix_color = (suffix_color + suffix_T * background) / 128.0;
-                float alpha_gradient = prefix * dot(image_gradient, round_half3(target.color) - suffix_color);
-                color_gradient += prefix * target_alpha * image_gradient;
-                opacity_gradient += alpha_gradient * exp(target_power);
-                power_gradient = alpha_gradient * target_alpha;
+                T = round_half(T - round_half(T * alpha));
             }
+            if (prefix == 0.0) continue;
+            suffix_color = (suffix_color + suffix_T * background) / 128.0;
+            float alpha_gradient = prefix * dot(image_gradient, round_half3(target.color) - suffix_color);
+            color_gradient += prefix * target_alpha * image_gradient;
+            opacity_gradient += alpha_gradient * exp(target_power);
+            float power_gradient = alpha_gradient * target_alpha;
             vec2 delta = sample_position - target.mean;
             vec2 contribution = power_gradient * vec2(target.conic_a * delta.x + target.conic_b * delta.y,
                                                     target.conic_b * delta.x + target.conic_c * delta.y);
@@ -244,8 +207,11 @@ void accumulate(uint target_index, uint queued_tile, uint queued_step, uint outp
 uint live_base(uint tile) { return input_data.words[image_info.live_offsets + tile]; }
 uint partial(uint tile, uint step) { return 11u * (image_info.gaussian_count + live_base(tile) + step); }
 
+// Two steps of 11 channels x 128 pixels = 11 KiB. Each channel has one
+// reducer so the additions follow the original row-major pixel order.
+shared float contributions[22][128];
+
 void process_bucket(uint bucket, uint lane) {
-    if (bucket >= image_info.bucket_count) return;
     // Upper bound handles empty tiles with repeated bucket offsets.
     uint lo = 0u, hi = image_info.tile_cols * image_info.tile_rows;
     while (hi - lo > 1u) {
@@ -253,25 +219,96 @@ void process_bucket(uint bucket, uint lane) {
         if (tile_bucket_base(mid) <= bucket) lo = mid;
         else hi = mid;
     }
-    uint step = ((bucket - tile_bucket_base(lo)) << image_info.bucket_shift) + lane;
-    if (step >= live_base(lo + 1u) - live_base(lo)) return;
-    uint id = tile_splat_index(lo, tile_pair_count(lo) - 1u - step);
-    accumulate(id, lo, step, partial(lo, step));
+    uint tile = lo;
+    uint begin = (bucket - tile_bucket_base(tile)) << image_info.bucket_shift;
+    uint end = min(begin + (1u << image_info.bucket_shift), live_base(tile + 1u) - live_base(tile));
+    if (begin >= end) return;
+
+    uvec2 origin = uvec2(tile % image_info.tile_cols, tile / image_info.tile_cols) * uvec2(16, 8);
+    uvec2 pixel = origin + uvec2(lane % 16u, lane / 16u);
+    vec2 sample_position = vec2(pixel) + vec2(0.5);
+    uint last = 0u;
+    float T = 0.0, rec = 0.0;
+    vec3 dlp = vec3(0.0);
+    if (pixel.x < image_info.width && pixel.y < image_info.height) {
+        uint count = image_info.width * image_info.height;
+        uint slot = 2u * ((pixel.y >> 1u) * image_info.width + pixel.x) + (pixel.y & 1u);
+        uint contributor = input_data.words[image_info.image_offset + 3u * count + slot];
+        last = contributor & 0x1ffffu;
+        if (last > begin) {
+            uint index = pixel.y * image_info.width + pixel.x;
+            uint base = image_info.image_offset + index;
+            dlp = round_half3(vec3(input_float(base), input_float(base + count), input_float(base + 2u * count)));
+            T = unpackHalf2x16(contributor >> 17u).x;
+            vec3 behind = round_half3(vec3(image_info.background_r, image_info.background_g, image_info.background_b));
+            if (last > end) {
+                // The next entry is this bucket's exit, including its scaled RGB prefix.
+                uint packed_lane = (lane & ~31u) | ((lane << 1u) & 30u) | ((lane >> 4u) & 1u);
+                uvec2 state = retained_state.states[(bucket + 1u) * 128u + packed_lane];
+                vec2 tr = unpackHalf2x16(state.x);
+                T = tr.x;
+                vec3 prefix = vec3(tr.y, unpackHalf2x16(state.y));
+                base = image_info.tile_words_offset - 3u * count + index;
+                vec3 rendered = round_half3(vec3(input_float(base), input_float(base + count), input_float(base + 2u * count)));
+                vec3 rest = round_half3(fma(rendered, vec3(128.0), -prefix));
+                behind = round_half3(rest * round_half(1.0 / T));
+            }
+            rec = pixel_gradient_dot(behind, dlp, 0.0);
+        }
+    }
+
+    // Replay each pixel once, carrying its half-rounded suffix across steps.
+    uint pairs = tile_pair_count(tile);
+    while (end > begin) {
+        uint batch = min(2u, end - begin);
+        for (uint i = 0u; i < batch; ++i) {
+            uint step = end - 1u - i;
+            uint c = i * 11u;
+            GaussianProjection g = load_gaussian(tile_splat_index(tile, pairs - 1u - step));
+            float power, alpha;
+            if (step >= last || !evaluate(g, sample_position, power, alpha)) {
+                for (uint j = 0u; j < 11u; ++j) contributions[c+j][lane] = 0.0;
+                continue;
+            }
+            T = reverse_T(T, alpha);
+            float weight = round_half(alpha * T);
+            float difference = pixel_gradient_dot(round_half3(g.color), dlp, -rec);
+            rec = round_half(fma(alpha, difference, rec));
+            vec3 color = round_half3(weight * dlp) / 128.0;
+            float dp = round_half(weight * difference) / 128.0;
+            vec2 d = sample_position - g.mean;
+            vec2 mean = dp * vec2(g.conic_a * d.x + g.conic_b * d.y, g.conic_b * d.x + g.conic_c * d.y);
+            contributions[c][lane] = color.r;
+            contributions[c+1u][lane] = color.g;
+            contributions[c+2u][lane] = color.b;
+            contributions[c+3u][lane] = dp / min(g.opacity, 255.0 / 256.0);
+            contributions[c+4u][lane] = mean.x;
+            contributions[c+5u][lane] = mean.y;
+            contributions[c+6u][lane] = dp * (-0.5 * d.x * d.x);
+            contributions[c+7u][lane] = dp * (-d.x * d.y);
+            contributions[c+8u][lane] = dp * (-0.5 * d.y * d.y);
+            contributions[c+9u][lane] = abs(mean.x);
+            contributions[c+10u][lane] = abs(mean.y);
+        }
+        barrier();
+        if (lane < 11u * batch) {
+            precise float sum = 0.0;
+            for (uint p = 0u; p < 128u; ++p) sum += contributions[lane][p];
+            output_data.values[partial(tile, end - 1u - lane / 11u) + lane % 11u] = sum;
+        }
+        barrier();
+        end -= batch;
+    }
     if (lane == 0u) atomicAdd(output_data.completed, 1u);
 }
 
-shared uint ticket;
 void main() {
     uint id = gl_GlobalInvocationID.x;
     if (image_info.use_retained_state == 0u) {
-        if (id < image_info.gaussian_count) accumulate(id, 0u, 0u, 11u * id);
+        if (id < image_info.gaussian_count) accumulate(id, 11u * id);
     } else if (image_info.gather == 0u) {
-        uint lane = gl_LocalInvocationIndex;
-        // Bound each worker's nested replay loops, including on software Vulkan.
-        if (lane == 0u) ticket = atomicAdd(output_data.next_bucket, 4u);
-        barrier();
-        for (uint first = ticket; first < image_info.bucket_count; first += 4u * gl_NumWorkGroups.x)
-            process_bucket(first + lane / 16u, lane % 16u);
+        for (uint bucket = gl_WorkGroupID.x; bucket < image_info.bucket_count; bucket += gl_NumWorkGroups.x)
+            process_bucket(bucket, gl_LocalInvocationIndex);
     } else if (id < image_info.gaussian_count) {
         // Fixed tile order avoids nondeterministic floating-point atomics.
         uint offsets = image_info.work_offset;
@@ -279,8 +316,8 @@ void main() {
         float sums[11];
         for (uint c = 0u; c < 11u; ++c) sums[c] = 0.0;
         for (uint job = begin; job < end; ++job) {
-            uint slot = offsets + image_info.gaussian_count + 1u + 2u * job;
-            uint base = partial(input_data.words[slot], input_data.words[slot+1u]);
+            uint slot = offsets + image_info.gaussian_count + 1u + job;
+            uint base = 11u * (image_info.gaussian_count + input_data.words[slot]);
             for (uint c = 0u; c < 11u; ++c) sums[c] += output_data.values[base+c];
         }
         for (uint c = 0u; c < 11u; ++c) output_data.values[11u*id+c] = sums[c];

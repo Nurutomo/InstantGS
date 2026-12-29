@@ -6,6 +6,12 @@
 #include <limits>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#define INSTANTGS_HAS_RUNTIME_AVX2 1
+#endif
 
 namespace instantgs {
 namespace {
@@ -49,7 +55,7 @@ float half_bits_to_float(std::uint32_t half) {
         value = mantissa == 0 ? std::numeric_limits<float>::infinity()
                               : std::numeric_limits<float>::quiet_NaN();
     } else if (exponent == 0) {
-        value = std::ldexp(static_cast<float>(mantissa), -24);
+        value = static_cast<float>(mantissa) * 0x1p-24f;
     } else {
         value = std::ldexp(static_cast<float>(1024u + mantissa),
                            static_cast<int>(exponent) - 25);
@@ -69,6 +75,46 @@ float quantize_normalized_byte(std::uint8_t value) {
     return static_cast<float>(value) / 255.0f;
 }
 
+#if defined(INSTANTGS_HAS_RUNTIME_AVX2)
+__attribute__((target("avx2,f16c")))
+static void round_half_avx2(const float *input, float *output, std::size_t count) {
+    std::size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m256 values = _mm256_loadu_ps(input + i);
+        // AVX2 conversion uses MXCSR round-to-nearest-even for binary16.
+        const __m128i packed = _mm256_cvtps_ph(values, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_ps(output + i, _mm256_cvtph_ps(packed));
+    }
+    for (; i < count; ++i) {
+        const __m128 scalar = _mm_set_ss(input[i]);
+        const std::uint16_t bits = static_cast<std::uint16_t>(_mm_cvtsi128_si32(
+            _mm_cvtps_ph(scalar, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+        const __m128 expanded = _mm_cvtph_ps(_mm_cvtsi32_si128(bits));
+        _mm_store_ss(output + i, expanded);
+    }
+}
+#endif
+
+#if defined(INSTANTGS_HAS_RUNTIME_AVX2)
+__attribute__((target("xsave")))
+static bool cpu_has_avx2_f16c() {
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & bit_F16C) || !(ecx & bit_AVX) || !(ecx & bit_OSXSAVE)) return false;
+    if ((static_cast<unsigned long long>(_xgetbv(0)) & 0x6u) != 0x6u) return false;
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2);
+}
+#endif
+
+void round_to_half_inplace(std::vector<float> &values) {
+#if defined(INSTANTGS_HAS_RUNTIME_AVX2)
+    if (cpu_has_avx2_f16c()) {
+        round_half_avx2(values.data(), values.data(), values.size());
+        return;
+    }
+#endif
+    for (float &value : values) value = round_to_half(value);
+}
+
 float round_to_half(float value) {
     std::uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -78,43 +124,30 @@ float round_to_half(float value) {
     if (exponent == 0xffu) {
         return half_bits_to_float(sign | 0x7c00u | (mantissa ? 0x200u : 0u));
     }
-    int half_exponent = static_cast<int>(exponent) - 127 + 15;
-    std::uint32_t half = 0;
-    if (half_exponent >= 31) {
-        half = sign | 0x7c00u;
-    } else if (half_exponent <= 0) {
-        if (half_exponent < -10) {
-            half = sign;
-        } else {
-            const std::uint32_t full = mantissa | 0x800000u;
-            const int shift = 14 - half_exponent;
-            const std::uint32_t remainder = full & ((1u << shift) - 1u);
-            const std::uint32_t halfway = 1u << (shift - 1);
-            std::uint32_t quantized = full >> shift;
-            if (remainder > halfway || (remainder == halfway && (quantized & 1u)))
-                ++quantized;
-            half = sign | quantized;
-        }
-    } else {
-        std::uint32_t quantized = mantissa >> 13;
-        const std::uint32_t remainder = mantissa & 0x1fffu;
-        if (remainder > 0x1000u || (remainder == 0x1000u && (quantized & 1u))) {
-            ++quantized;
-            if (quantized == 0x400u) {
-                quantized = 0;
-                ++half_exponent;
-            }
-        }
-        half = half_exponent >= 31 ? (sign | 0x7c00u)
-                                   : (sign | (static_cast<std::uint32_t>(half_exponent) << 10) | quantized);
+    const int half_exponent = static_cast<int>(exponent) - 127 + 15;
+    if (half_exponent >= 31) return half_bits_to_float(sign | 0x7c00u);
+    if (half_exponent > 0) {
+        // Normal binary16: round off 13 low bits in place, including carry
+        // into the exponent. The lowest retained bit breaks ties to even.
+        bits = (bits + 0xfffu + ((bits >> 13) & 1u)) & ~0x1fffu;
+        if ((bits & 0x7fffffffu) >= 0x47800000u) return half_bits_to_float(sign | 0x7c00u);
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
     }
+    if (half_exponent < -10) return std::copysign(0.0f, value);
+    const std::uint32_t full = mantissa | 0x800000u;
+    const int shift = 14 - half_exponent;
+    const std::uint32_t halfway = 1u << (shift - 1);
+    const auto quantized = (full + halfway - 1u + ((full >> shift) & 1u)) >> shift;
+    const auto half = sign | quantized;
     return half_bits_to_float(half);
 }
 
 bool loss_gradient_l1_dssim_l2(const std::vector<float> &rendered,
                                const std::vector<std::uint8_t> &target_rgb8,
                                int width, int height, const LossWeights &weights,
-                               std::vector<float> &gradient, std::string &error) {
+                               std::vector<float> &gradient, std::string &error, float *value) {
+    if (value) *value = 0.0f;
     gradient.clear();
     if (width <= 0 || height <= 0) return fail(error, "loss image dimensions must be positive");
     const std::size_t pixels = static_cast<std::size_t>(width) * height;
@@ -137,6 +170,7 @@ bool loss_gradient_l1_dssim_l2(const std::vector<float> &rendered,
     std::transform(target_rgb8.begin(), target_rgb8.end(), target.begin(),
                    [](std::uint8_t value) { return quantize_normalized_byte(value); });
     gradient.assign(values, 0.0f);
+    double total = 0.0;
     const float inv_count = 1.0f / static_cast<float>(values);
     const float d_ssim_scale = -weights.lambda_dssim * inv_count * weights.gradient_scale;
     const float l1_scale = weights.lambda_l1 * inv_count * weights.gradient_scale;
@@ -166,6 +200,14 @@ bool loss_gradient_l1_dssim_l2(const std::vector<float> &rendered,
                 const float B = var_x + var_y + weights.c2;
                 const float C = 2.0f * mean_x * mean_y + weights.c1;
                 const float D = 2.0f * cov_xy + weights.c2;
+                if (value) {
+                    const float ssim = (C * D) / (A * B);
+                    const std::size_t pixel_index = index(c, y, x, width, height);
+                    const float diff = rendered[pixel_index] - target[pixel_index];
+                    total += weights.lambda_l1 * std::fabs(diff) +
+                             weights.lambda_l2 * diff * diff +
+                             weights.lambda_dssim * (1.0f - ssim);
+                }
                 const float dmean_u = 2.0f * mean_y * D / (A * B) -
                                       2.0f * mean_x * C * D / (A * A * B);
                 const float dvar_x = -C * D / (A * B * B);
@@ -195,6 +237,7 @@ bool loss_gradient_l1_dssim_l2(const std::vector<float> &rendered,
         const float d_l2 = l2_scale * diff;
         gradient[pixel_index] += d_l1 + d_l2;
     }
+    if (value) *value = static_cast<float>(total / static_cast<double>(values));
     return true;
 }
 

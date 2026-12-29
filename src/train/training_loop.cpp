@@ -9,6 +9,8 @@
 #include <cmath>
 #include <numeric>
 #include <map>
+#include <future>
+#include <chrono>
 
 namespace instantgs {
 namespace {
@@ -33,14 +35,15 @@ void add_gradient(GaussianParameterGradient &sum, const GaussianParameterGradien
 } // namespace
 
 bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
-                         const TrainingConfig &config, std::string &error) {
+                         const TrainingConfig &config, std::string &error,
+                         VulkanContext context) {
     const CompiledSchedule schedule = dataset.schedule;
-    return initialize(std::move(dataset), std::move(initial_model), schedule, config, error);
+    return initialize(std::move(dataset), std::move(initial_model), schedule, config, error, std::move(context));
 }
 
 bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
                          const CompiledSchedule &schedule, const TrainingConfig &config,
-                         std::string &error) {
+                         std::string &error, VulkanContext context) {
     initialized_ = false;
     error.clear();
     if (dataset.cameras.empty()) return fail(error, "training requires at least one camera");
@@ -83,9 +86,11 @@ bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
 
     pipeline_.reset();
     optimizer_.reset();
+    loss_.reset();
     ema_.reset();
     prune_scorer_.reset();
-    if (!context_.initialize(error)) {
+    context_ = std::move(context);
+    if (!context_.ready() && !context_.initialize(error)) {
         error = "Vulkan training backend unavailable: " + error;
         return false;
     }
@@ -130,7 +135,8 @@ bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
         state_.densification_view_count.assign(state_.model.items.size(), 0.0f);
     state_.parent_index.resize(state_.model.items.size());
     std::iota(state_.parent_index.begin(), state_.parent_index.end(), 0);
-    if (!optimizer_.emplace().initialize(context_, error) ||
+    if (!loss_.emplace().initialize(context_, error) ||
+        !optimizer_.emplace().initialize(context_, error) ||
         !prune_scorer_.emplace().initialize(context_, error) ||
         !ema_.initialize(context_, "ema.comp.spv", 12, error)) return false;
     target_cache_.resize(1 + dataset_.schedule.resolution_scales.size());
@@ -202,6 +208,7 @@ const TrainingCamera *Trainer::camera_at_resolution(std::size_t camera_index,
     }
     if (resolution_index < 0 || resolution_index >= static_cast<int>(target_cache_.size()))
         return nullptr;
+    if (resolution_index == 0) return &dataset_.cameras[camera_index];
     auto &cache = target_cache_[static_cast<std::size_t>(resolution_index)];
     if (cache.empty()) cache.resize(dataset_.cameras.size());
     if (!cache[camera_index].target_rgb8.empty()) return &cache[camera_index];
@@ -234,6 +241,13 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
     if (!initialized_) return fail(error, "trainer is not initialized");
     if (iteration < 1 || iteration >= config_.iterations)
         return fail(error, "training iteration is outside the compiled schedule");
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto elapsed = [](Clock::time_point since) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+    };
+    TrainingIterationStats record;
+    context_.submit_ms = 0;
     const IterationSettings &settings = dataset_.schedule.settings[static_cast<std::size_t>(iteration)];
     if (settings.sh_degree < 0 || settings.sh_degree > 3)
         return fail(error, "iteration SH degree is outside the supported range");
@@ -258,28 +272,40 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
     std::vector<GaussianParameterGradient> accumulated(gaussian_count);
     double total_loss = 0.0;
     std::uint64_t draw = 8ull * iteration;
-    for (std::size_t camera_index : views) {
-        const TrainingCamera *target = camera_at_resolution(
-            camera_index, settings.resolution_index, error);
+    // Only CPU projection packing/sort runs ahead; GPU work and stateful
+    // gradient/statistics accumulation remain ordered while the model is read-only.
+    const float depth_scale = static_cast<float>(dataset_.scene_radius);
+    std::future<PreparedProjection> pending;
+    for (std::size_t index = 0; index < views.size(); ++index) {
+        const TrainingCamera *target = camera_at_resolution(views[index], settings.resolution_index, error);
         if (!target) return false;
         const camera view = make_training_render_camera(*target, target->width, target->height,
                                                         config_.background);
-        std::vector<float> rendered_rgb;
+        const auto forward_start = Clock::now();
+        PreparedProjection prepared;
+        if (pending.valid()) prepared = pending.get();
+        if (config_.prepare_next_view && index + 1 < views.size() && gaussian_count) {
+            const auto *next = camera_at_resolution(views[index + 1], settings.resolution_index, error);
+            if (!next) return false;
+            const auto next_view = make_training_render_camera(*next, next->width, next->height, config_.background);
+            try {
+                pending = std::async(std::launch::async, prepare_projection, std::cref(state_.model),
+                                     next_view, settings.sh_degree, depth_scale);
+            } catch (const std::system_error &) {
+                // No worker available: pack inline when this view is reached.
+            }
+        }
         VulkanForwardRetainedState retained;
-        if (!pipeline_.render_float_retained(state_.model, view, settings.sh_degree,
-                                             rendered_rgb, retained, error,
-                                             static_cast<float>(dataset_.scene_radius)))
+        if (!pipeline_.render_training_view(state_.model, view, settings.sh_degree, retained, error,
+                                             depth_scale, prepared.inputs.empty() ? nullptr : &prepared))
             return false;
         const std::size_t pixels = static_cast<std::size_t>(target->width) * target->height;
-        if (rendered_rgb.size() != pixels * 3 || target->target_rgb8.size() != pixels * 3)
+        if (retained.image_chw.size() != pixels * 3 || target->target_rgb8.size() != pixels * 3)
             return fail(error, "rendered image does not match the training target");
-        std::vector<float> rendered_planar(pixels * 3);
-        for (std::size_t i = 0; i < pixels; ++i)
-            for (std::size_t channel = 0; channel < 3; ++channel)
-                rendered_planar[channel * pixels + i] =
-                    round_to_half(rendered_rgb[i * 3 + channel]);
+        record.forward_ms += elapsed(forward_start);
+        const auto loss_start = Clock::now();
         // The reference stores the training image and its backward input in FP16 planes.
-        for (float &value : retained.image_chw) value = round_to_half(value);
+        round_to_half_inplace(retained.image_chw);
 
         float view_loss = 0.0f;
 
@@ -288,15 +314,17 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
         TrainingLossConfig loss_config{
             config_.loss, pixel_gradient_scale(target->width * target->height)};
         std::vector<float> pixel_gradient;
-        if (!compute_training_pixel_gradient(rendered_planar, *target, loss_config,
-                                             pixel_gradient, error, &view_loss))
+        if (!loss_->compute(retained.image_chw, *target, loss_config, pixel_gradient, error, &view_loss))
             return false;
         total_loss += view_loss;
-        for (float &value : pixel_gradient) value = round_to_half(value);
+        round_to_half_inplace(pixel_gradient);
+        record.loss_ms += elapsed(loss_start);
+        const auto backward_start = Clock::now();
         std::vector<GaussianParameterGradient> view_gradient;
         if (!pipeline_.backward_parameters_retained(state_.model, view, settings.sh_degree,
                                                     retained, pixel_gradient, view_gradient, error))
             return false;
+        record.backward_ms += elapsed(backward_start);
         if (view_gradient.size() != gaussian_count)
             return fail(error, "backward pass returned the wrong Gaussian gradient count");
         for (std::size_t i = 0; i < gaussian_count; ++i)
@@ -331,6 +359,7 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
             }
         }
     }
+    const auto optimizer_start = Clock::now();
     AdamConfig adam = config_.adam;
     adam.scale_regularization = settings.scale_reg;
     adam.opacity_entropy_weight = static_cast<float>(settings.entropy_weight);
@@ -363,7 +392,7 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
     if (!state_.ema_opacity_logits.empty() &&
         iteration - dataset_.schedule.density_plan.tail_start >= dataset_.schedule.density_plan.window_steps &&
         !ema_step(iteration - plan.tail_start, true, error)) return false;
-    TrainingIterationStats record;
+    record.optimizer_ms = elapsed(optimizer_start);
     record.iteration = iteration;
     record.sh_degree = settings.sh_degree;
     record.views = static_cast<int>(views.size());
@@ -393,6 +422,8 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
         state_.ema_opacity_logits.assign(state_.model.items.size(), 0);
         state_.ema_log_scale.assign(state_.model.items.size(), {});
     }
+    record.update_ms = elapsed(start);
+    record.submit_ms = context_.submit_ms;
     history_.push_back(record);
     return true;
 }

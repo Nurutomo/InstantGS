@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace instantgs {
@@ -25,7 +26,21 @@ struct ForwardGaussian {
     float opacity_factor = 1.0f; // sqrt(unfiltered determinant / filtered determinant)
 };
 
+struct ComputeBuffer {
+    VkBuffer handle = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0, capacity = 0, allocation_bytes = 0;
+    bool local = false;
+    VkBufferUsageFlags usage = 0;
+    VkMemoryPropertyFlags properties = 0;
+};
+
 struct VulkanComputePipeline {
+    // Dispatches are synchronous; these allocations are idle before each reuse.
+    std::array<ComputeBuffer, 3> scratch{};
+    std::vector<ComputeBuffer> resident;
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE;
     VulkanContext *context = nullptr;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -47,7 +62,13 @@ struct VulkanComputePipeline {
 
 bool dispatch_words(VulkanComputePipeline &pipeline, std::vector<std::uint32_t> &input,
                     std::vector<std::uint32_t> &output, const void *push,
-                    std::uint32_t groups, std::string &error);
+                    std::uint32_t groups, std::string &error, std::uint32_t channels = 1);
+
+bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
+                       std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
+                       std::vector<std::uint32_t> &output, bool write_second, const void *push,
+                       std::uint32_t groups, std::string &error, bool &unavailable);
+void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches = 0);
 
 struct ProjectedSplat {
     std::size_t source_index = 0;
@@ -63,6 +84,8 @@ struct VulkanForwardRetainedState {
     std::vector<std::uint32_t> tile_words;
     // Upstream-compatible uint2 bucket state: half T + half R in word 0, half G/B in word 1.
     std::vector<std::uint32_t> bucket_states;
+    // Training views borrow the pipeline's buckets and projections until its next render or project call.
+    std::shared_ptr<const int> bucket_token;
     // Vertical pixel pairs, low 17 bits: last blend ordinal, high 15: positive half T.
     std::vector<std::uint32_t> contributors;
     std::vector<std::uint32_t> tile_max_contributor;
@@ -91,13 +114,30 @@ struct VulkanCompositeBackward {
              std::uint32_t height, vec3 background, const std::vector<float> &pixel_gradient_chw,
              std::vector<ProjectedGradient> &gradient, std::string &error,
              std::uint32_t tile_cols, std::uint32_t tile_rows,
-             const VulkanForwardRetainedState *retained = nullptr);
+             const VulkanForwardRetainedState *retained = nullptr,
+             const ComputeBuffer *device_buckets = nullptr, const ComputeBuffer *device_projection = nullptr);
     bool run_retained(const std::vector<ForwardGaussian> &splats, std::uint32_t width,
                       std::uint32_t height, vec3 background,
                       const std::vector<float> &pixel_gradient_chw,
                       const VulkanForwardRetainedState &retained,
                       std::vector<ProjectedGradient> &gradient, std::string &error);
 };
+
+struct GpuGaussianInput {
+    float position_opacity[4];
+    float dc_scale_x[4];
+    float scale_yz[4];
+    float rotation_wxyz[4];
+    float color_override[4]; // activated RGB + flag (SH degree > 0)
+};
+
+struct PreparedProjection {
+    std::vector<GpuGaussianInput> inputs;
+    std::vector<std::size_t> order;
+};
+
+PreparedProjection prepare_projection(const gaussian_cloud &cloud, const camera &cam,
+                                      int sh_degree, float depth_scale);
 
 struct VulkanForwardPipeline {
     float compact_box_mult = 1.0f;
@@ -132,9 +172,19 @@ struct VulkanForwardPipeline {
     bool render_float(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
                       std::vector<float> &rgb, std::string &error,
                       float depth_scale = 1.0f);
+    bool render_training_view(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
+                              VulkanForwardRetainedState &retained, std::string &error,
+                              float depth_scale, PreparedProjection *prepared);
+private:
+    std::shared_ptr<const int> bucket_token_;
+    bool render_impl(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
+                     std::vector<float> *rgb, VulkanForwardRetainedState &retained,
+                     std::string &error, float depth_scale, PreparedProjection *prepared);
+public:
     bool render_float_retained(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
                                std::vector<float> &rgb, VulkanForwardRetainedState &retained,
-                               std::string &error, float depth_scale = 1.0f);
+                               std::string &error, float depth_scale = 1.0f,
+                               PreparedProjection *prepared = nullptr);
     bool project(const gaussian_cloud &cloud, const camera &cam,
                  std::vector<ProjectedSplat> &projected, std::string &error,
                  float depth_scale = 1.0f);

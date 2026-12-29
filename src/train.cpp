@@ -4,6 +4,7 @@
 #include "train/evaluate.hpp"
 #endif
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -15,16 +16,16 @@
 namespace instantgs {
 namespace fs = std::filesystem;
 #ifdef INSTANTGS_HAVE_VULKAN
-static int evaluate_scene(const SceneRun &run, const SceneData &scene, const gaussian_cloud &model) {
+static int evaluate_scene(const SceneRun &run, const SceneData &scene, const gaussian_cloud &model,
+                          VulkanContext &context) {
     std::string error;
-    VulkanContext context;
     VulkanForwardPipeline pipeline;
     EvaluationMetrics metrics;
     const auto method = "ours_" + std::to_string(run.options.iterations);
     const fs::path output(run.model_path);
     const auto frames = run.export_images ? (output / "test" / method).string() : "";
     const auto background = run.white_background ? v3(1,1,1) : v3(0,0,0);
-    if (!context.initialize(error) || !pipeline.initialize(context, error) || pipeline.using_cpu_fallback()) {
+    if (!pipeline.initialize(context, error) || pipeline.using_cpu_fallback()) {
         std::fprintf(stderr, "Evaluation requires Vulkan compute: %s\n", error.c_str());
         return 1;
     }
@@ -125,10 +126,31 @@ int run_scene(const SceneRun &run) {
     const auto &init_ply = run.init_ply;
     const int resume_iteration = run.resume_iteration;
     try {
+        std::string error;
+#ifdef INSTANTGS_HAVE_VULKAN
+        VulkanContext context;
+        if (!context.initialize(error, run.backend)) {
+            std::fprintf(stderr, "Vulkan compute unavailable: %s\n", error.c_str());
+            return 1;
+        }
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context.physical_device(), &properties);
+        const auto type = properties.deviceType;
+        const char *device = "other";
+        switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: device = "cpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: device = "integrated_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: device = "discrete_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: device = "virtual_gpu"; break;
+        default: break;
+        }
+        std::printf("Backend: %s (Vulkan compute), device: %s (%s)\n",
+                    type == VK_PHYSICAL_DEVICE_TYPE_CPU ? "cpu" : "vulkan", properties.deviceName, device);
+        std::fflush(stdout);
+#endif
         instantgs::SceneData scene = instantgs::load_colmap_scene(
             run.root, run.images, run.eval, !run.skip_training && init_ply.empty() && resume_iteration == 0);
         gaussian_cloud initial_model;
-        std::string error;
         if (!run.lpips_weights.empty() && !fs::is_regular_file(run.lpips_weights)) {
             std::fprintf(stderr, "LPIPS weights must be a local regular file\n");
             return 2;
@@ -145,7 +167,7 @@ int run_scene(const SceneRun &run) {
                 std::fprintf(stderr, "%s: %s\n", path.string().c_str(), error.c_str());
                 return 1;
             }
-            return evaluate_scene(run, scene, initial_model);
+            return evaluate_scene(run, scene, initial_model, context);
 #else
             std::fprintf(stderr, "Evaluation requires a Vulkan build\n");
             return 3;
@@ -189,19 +211,9 @@ int run_scene(const SceneRun &run) {
         config.model_path = model_path;
         config.resume_iteration = static_cast<std::uint64_t>(resume_iteration);
         instantgs::Trainer trainer;
-        if (!trainer.initialize(std::move(dataset), std::move(initial_model), config, error)) {
+        if (!trainer.initialize(std::move(dataset), std::move(initial_model), config, error, std::move(context))) {
             std::fprintf(stderr, "instantgs train: %s\n", error.c_str());
             return 1;
-        }
-        std::printf("Backend: %s\n", trainer.backend_status().c_str());
-        const auto type = trainer.device_type();
-        const char *device = "other";
-        switch (type) {
-        case VK_PHYSICAL_DEVICE_TYPE_CPU: device = "cpu"; break;
-        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: device = "integrated_gpu"; break;
-        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: device = "discrete_gpu"; break;
-        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: device = "virtual_gpu"; break;
-        default: break;
         }
         const int cadence = type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 10 : 100;
         const auto save = [&](int iteration, std::string &message) {
@@ -219,6 +231,8 @@ int run_scene(const SceneRun &run) {
         auto update_start = start;
         double training_ms = 0;
         int samples = 0;
+        const auto *profile_env = std::getenv("INSTANTGS_PROFILE");
+        const bool profile = profile_env && std::string_view(profile_env) == "1";
         const auto progress = [&](const TrainingIterationStats &record, std::string &message) {
             const auto now = Clock::now();
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
@@ -231,6 +245,14 @@ int run_scene(const SceneRun &run) {
                         "\"gaussians\":%zu,\"elapsedMs\":%lld,\"etaMs\":%s,\"deviceType\":\"%s\","
                         "\"checkpointEvery\":%d}\n", record.iteration, total_updates, loss.c_str(),
                         record.gaussians, static_cast<long long>(elapsed.count()), eta.c_str(), device, cadence);
+            if (profile)
+                std::printf("[TRAIN_PROFILE] iter=%d views=%d updateMs=%.2f submitWaitMs=%.2f "
+                            "forwardMs=%.2f lossMs=%.2f backwardMs=%.2f optimizerMs=%.2f otherMs=%.2f "
+                            "bufferMiB=%.2f deviceLocalMiB=%.2f\n",
+                            record.iteration, record.views, record.update_ms, record.submit_ms, record.forward_ms,
+                            record.loss_ms, record.backward_ms, record.optimizer_ms,
+                            record.update_ms - record.forward_ms - record.loss_ms - record.backward_ms - record.optimizer_ms,
+                            trainer.context().allocated_bytes / 1048576.0, trainer.context().local_bytes / 1048576.0);
             if (record.iteration % 100 == 0 || record.iteration == 1)
                 std::printf("[ITER %d] loss %.6f Gaussians %zu\n", record.iteration, record.loss,
                             record.gaussians);
@@ -245,7 +267,7 @@ int run_scene(const SceneRun &run) {
             return 1;
         }
         if (run.eval && (!run.skip_metrics || run.export_images))
-            return evaluate_scene(run, scene, trainer.state().model);
+            return evaluate_scene(run, scene, trainer.state().model, trainer.context());
         return 0;
 #else
         std::fprintf(stderr,

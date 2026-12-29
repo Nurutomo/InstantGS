@@ -15,12 +15,13 @@ namespace {
 
 void usage(FILE *out) {
     std::fprintf(out,
-                 "Usage: instantgs render INPUT.ply OUTPUT.png [--width N] [--height N] [--fov DEGREES]\n"
-                 "       instantgs train DATASET_ROOT [--images DIR] [--iterations N] [--eval] [--lpips-weights FILE]\n"
-                 "              [--init-ply FILE] [--model-path DIR] [--resume ITERATION] [--metrics-only] [--white-background]\n"
+                 "Usage: instantgs render INPUT.ply OUTPUT.png [--backend cpu] [--width N] [--height N] [--fov DEGREES]\n"
+                 "       instantgs train DATASET_ROOT [--backend cpu|vulkan] [--images DIR] [--iterations N] [--eval] [--lpips-weights FILE]\n"
+                 "              [--init-ply FILE] [--model-path DIR] [--resume ITERATION] [--metrics-only | --export-images] [--white-background]\n"
                  "       instantgs full-eval --help\n"
 #ifdef INSTANTGS_HAVE_VULKAN
-                 "Training runs the Vulkan differentiable renderer, loss backward and Adam optimizer.\n");
+                 "Training uses Vulkan compute: cpu requires a software CPU device; vulkan requires a hardware GPU.\n"
+                 "Omitting --backend selects the first compatible device. --export-images implies --eval.\n");
 #else
                  "This build has no Vulkan support; train only prepares inputs and exits with status 3.\n");
 #endif
@@ -39,6 +40,7 @@ int train_command(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--metrics-only" || option == "--metrics_only") { run.metrics_only = run.eval = true; continue; }
+        if (option == "--export-images") { run.export_images = run.eval = true; continue; }
         if (option == "--eval") { run.eval = true; continue; }
         if (option == "--white-background") { run.white_background = true; continue; }
         if (i + 1 >= argc) {
@@ -46,7 +48,9 @@ int train_command(int argc, char **argv) {
             return 2;
         }
         const char *value = argv[++i];
-        if (option == "--images") run.images = value;
+        if (option == "--backend") {
+            if (!instantgs::parse_backend(value, run.backend)) return 2;
+        } else if (option == "--images") run.images = value;
         else if (option == "--lpips-weights") {
             std::error_code ec;
             if (!std::filesystem::is_regular_file(value, ec) || ec) {
@@ -141,6 +145,10 @@ int train_command(int argc, char **argv) {
             return 2;
         }
     }
+    if (run.metrics_only && run.export_images) {
+        std::fprintf(stderr, "instantgs train: --metrics-only and --export-images cannot be combined\n");
+        return 2;
+    }
     if (!run.init_ply.empty() && run.resume_iteration > 0) {
         std::fprintf(stderr, "instantgs train: --init-ply and --resume cannot be combined\n");
         return 2;
@@ -179,7 +187,12 @@ int main(int argc, char **argv) {
             return 2;
         }
         const std::string option = argv[i++];
-        if (option == "--width") {
+        if (option == "--backend") {
+            if (std::strcmp(argv[i], "cpu")) {
+                std::fprintf(stderr, "instantgs render: only --backend cpu (native CPU reference) is supported\n");
+                return 2;
+            }
+        } else if (option == "--width") {
             if (!positive_int(argv[i], width)) goto bad_option;
         } else if (option == "--height") {
             if (!positive_int(argv[i], height)) goto bad_option;
@@ -212,6 +225,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    std::puts("Backend: cpu (native CPU reference)");
+    std::fflush(stdout);
     gaussian_cloud cloud;
     std::string error;
     if (!ply_load_gaussians(argv[2], cloud, error)) {

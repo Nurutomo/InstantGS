@@ -14,6 +14,7 @@ float quantize_normalized_byte(std::uint8_t value);
 // Round-trips a value through IEEE binary16 (round-to-nearest-even), matching the
 // reference rasterizer's FP16 pixel and gradient storage.
 float round_to_half(float value);
+void round_to_half_inplace(std::vector<float> &values);
 
 struct LossWeights {
     float lambda_l1 = 0.8f; // 1 - default lambda_dssim in instantgs/interface/training.cpp
@@ -30,7 +31,8 @@ struct LossWeights {
 bool loss_gradient_l1_dssim_l2(const std::vector<float> &rendered,
                                const std::vector<std::uint8_t> &target_rgb8,
                                int width, int height, const LossWeights &weights,
-                               std::vector<float> &gradient, std::string &error);
+                               std::vector<float> &gradient, std::string &error,
+                               float *value = nullptr);
 
 // Same L1 + L2 + DSSIM objective the gradient is the derivative of.
 bool loss_value_l1_dssim_l2(const std::vector<float> &rendered,

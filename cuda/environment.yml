@@ -1,0 +1,21 @@
+name: instantgs
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - setuptools
+  - wheel
+  - ninja
+  - gcc_linux-64=11
+  - gxx_linux-64=11
+  - cuda-version=12.9
+  - cuda-nvcc
+  - cuda-cudart-dev
+  - cuda-cccl=12.9.*
+  - pytorch=2.8.0=cuda129*
+  - pillow
+  - numpy
+  - libdeflate
+  - libjpeg-turbo

@@ -19,7 +19,7 @@ int full_eval(int argc, char **argv) {
         std::string key = argv[i];
         std::replace(key.begin(), key.end(), '_', '-');
         if (key == "--help" || key == "-h") {
-            std::puts("instantgs full-eval [--preset default|quality] [--scene NAME] [--output-path DIR]\n"
+            std::puts("instantgs full-eval [--backend cpu|vulkan] [--preset default|quality] [--scene NAME] [--output-path DIR]\n"
                       "  [--mipnerf360 DIR] [--tanksandtemples DIR] [--deepblending DIR]\n"
                       "  [--skip-training] [--skip-evaluation] [--skip-metrics] [--metrics-only] [--lpips-weights FILE]");
             return 0;
@@ -33,7 +33,9 @@ int full_eval(int argc, char **argv) {
                 std::fprintf(stderr, "Missing value for %s\n", key.c_str());
                 return 2;
             }
-            if (key == "--preset") preset = argv[i];
+            if (key == "--backend") {
+                if (!parse_backend(argv[i], run.backend)) return 2;
+            } else if (key == "--preset") preset = argv[i];
             else if (key == "--output-path") output = argv[i];
             else if (key == "--scene") filter = argv[i];
             else if (key == "--iterations") { char *end=nullptr; long n=std::strtol(argv[i], &end, 10); if (!*argv[i] || !end || *end || n < 1 || n > 8192) return 2; run.override_iterations=static_cast<int>(n); }

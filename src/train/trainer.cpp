@@ -48,11 +48,9 @@ bool compute_training_pixel_gradient(const std::vector<float>& rendered,
             planar_target[channel * pixels + i] = camera.target_rgb8[i * 3 + channel];
     LossWeights weights = loss.weights;
     weights.gradient_scale = loss.pixel_gradient_scale;
-    if (value && !loss_value_l1_dssim_l2(rendered, planar_target, camera.width, camera.height,
-                                          weights, *value, error)) return false;
     return loss_gradient_l1_dssim_l2(rendered, planar_target,
                                      camera.width, camera.height, weights,
-                                     gradient, error);
+                                     gradient, error, value);
 }
 
 namespace {
