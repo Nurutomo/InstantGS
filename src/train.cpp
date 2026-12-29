@@ -246,10 +246,10 @@ int run_scene(const SceneRun &run) {
                         "\"checkpointEvery\":%d}\n", record.iteration, total_updates, loss.c_str(),
                         record.gaussians, static_cast<long long>(elapsed.count()), eta.c_str(), device, cadence);
             if (profile)
-                std::printf("[TRAIN_PROFILE] iter=%d views=%d updateMs=%.2f submitWaitMs=%.2f "
+                std::printf("[TRAIN_PROFILE] iter=%d views=%d asyncViews=%d updateMs=%.2f submitWaitMs=%.2f "
                             "forwardMs=%.2f lossMs=%.2f backwardMs=%.2f optimizerMs=%.2f otherMs=%.2f "
                             "bufferMiB=%.2f deviceLocalMiB=%.2f\n",
-                            record.iteration, record.views, record.update_ms, record.submit_ms, record.forward_ms,
+                            record.iteration, record.views, record.overlapped_views, record.update_ms, record.submit_ms, record.forward_ms,
                             record.loss_ms, record.backward_ms, record.optimizer_ms,
                             record.update_ms - record.forward_ms - record.loss_ms - record.backward_ms - record.optimizer_ms,
                             trainer.context().allocated_bytes / 1048576.0, trainer.context().local_bytes / 1048576.0);

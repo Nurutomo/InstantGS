@@ -301,8 +301,13 @@ void residency(VulkanAdam &optimizer) {
     advance(true);
 }
 
-void resize_batches(VulkanAdam &optimizer) {
-    constexpr std::size_t batch = 32 * 1024;
+void resize_batches(VulkanAdam &optimizer, VulkanContext &context) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
+    const auto batch = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 32768u : VulkanAdam::batch_size(14);
+    static_assert(VulkanAdam::batch_size(14) > 32768 && VulkanAdam::batch_size(14) % 32 == 0);
+    static_assert(VulkanAdam::batch_size(59) >= 55000);
+    static_assert(VulkanAdam::batch_size(59) * 59ull * 40 <= 128ull * 1024 * 1024);
     TrainingModelState state;
     std::vector<GaussianParameterGradient> gradients;
     std::string error;
@@ -432,7 +437,7 @@ int main() {
     VulkanAdam optimizer;
     check(optimizer.initialize(context, error), error);
     residency(optimizer);
-    resize_batches(optimizer);
+    resize_batches(optimizer, context);
     rounding(optimizer);
     shared_root_oracle(optimizer);
     AdamConfig config;

@@ -140,8 +140,10 @@ void test_camera_lookahead() {
     std::string error;
     Trainer serial, overlapped;
     config.prepare_next_view = false;
+    config.overlap_gradients = false;
     assert(serial.initialize(dataset, model_fixture(), config, error));
     config.prepare_next_view = true;
+    config.overlap_gradients = true;
     assert(overlapped.initialize(dataset, model_fixture(), config, error));
     for (int iteration = 1; iteration < config.iterations; ++iteration) {
         assert(serial.run_iteration(iteration, error));
@@ -150,6 +152,12 @@ void test_camera_lookahead() {
         const auto &stats = serial.history().back();
         assert(stats.submit_ms > 0 && stats.update_ms >= stats.submit_ms);
         assert(stats.forward_ms > 0 && stats.backward_ms > 0 && stats.optimizer_ms > 0);
+        assert(stats.overlapped_views == 0);
+        assert(overlapped.history().back().overlapped_views == 1);
+        assert(serial.state().densification_gradient_sum == overlapped.state().densification_gradient_sum);
+        assert(serial.state().densification_gradient_max == overlapped.state().densification_gradient_max);
+        assert(serial.state().model.raw_rotation == overlapped.state().model.raw_rotation);
+        assert(serial.state().model.raw_opacity == overlapped.state().model.raw_opacity);
         assert(serial.history().back().loss == overlapped.history().back().loss);
         assert(serial.state().model.raw_dc == overlapped.state().model.raw_dc);
         assert(serial.state().model.raw_scale == overlapped.state().model.raw_scale);

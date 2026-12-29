@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -286,7 +287,8 @@ struct ResidentCopy {
 
 // Each distinct pipeline owns one descriptor set. Repeat a pipeline only with the same set.
 bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
-                    const Buffer *clear = nullptr, const ResidentCopy *copy = nullptr) {
+                    const Buffer *clear = nullptr, const ResidentCopy *copy = nullptr,
+                    const std::function<bool()> &while_pending = {}) {
     VulkanContext &context = *passes.begin()->pipeline.context;
     const VkDevice device = context.device();
     auto &owner = passes.begin()->pipeline;
@@ -375,11 +377,36 @@ bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &command;
+        if (!owner.fence) {
+            VkFenceCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            result = vkCreateFence(device, &info, nullptr, &owner.fence);
+            if (result != VK_SUCCESS) {
+                owner.fence = VK_NULL_HANDLE;
+                return fail(error, result_message("vkCreateFence", result));
+            }
+        } else {
+            result = vkResetFences(device, 1, &owner.fence);
+            if (result != VK_SUCCESS) return fail(error, result_message("vkResetFences", result));
+        }
         const auto start = std::chrono::steady_clock::now();
-        result = vkQueueSubmit(context.compute_queue(), 1, &submit, VK_NULL_HANDLE);
-        if (result == VK_SUCCESS) result = vkQueueWaitIdle(context.compute_queue());
-        context.submit_ms += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - start).count();
+        result = vkQueueSubmit(context.compute_queue(), 1, &submit, owner.fence);
+        if (result == VK_SUCCESS) {
+            const auto submitted = std::chrono::steady_clock::now();
+            // All submitted resources must outlive the fence, even if host work fails.
+            bool ok = true;
+            try {
+                if (while_pending) ok = while_pending();
+            } catch (...) {
+                vkWaitForFences(device, 1, &owner.fence, VK_TRUE, UINT64_MAX);
+                throw;
+            }
+            const auto waiting = std::chrono::steady_clock::now();
+            result = vkWaitForFences(device, 1, &owner.fence, VK_TRUE, UINT64_MAX);
+            context.submit_ms += std::chrono::duration<double, std::milli>(
+                (submitted - start) + (std::chrono::steady_clock::now() - waiting)).count();
+            if (!ok) return false;
+        }
     }
     if (result != VK_SUCCESS) return fail(error, result_message("Vulkan compute submission", result));
     return true;
@@ -1065,14 +1092,15 @@ void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches)
 bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
                        std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
                        std::vector<std::uint32_t> &output, bool write_second, const void *push,
-                       std::uint32_t groups, std::string &error, bool &unavailable) {
+                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable) {
     unavailable = false;
     if (!pipeline.pipeline || !push || !groups || input.empty() || output.empty() ||
         (seed && seed->size() != output.size())) return fail(error, "invalid resident dispatch");
     auto &context = *pipeline.context;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(context.physical_device(), &props);
-    if (groups > props.limits.maxComputeWorkGroupCount[0] || input.size() > props.limits.maxStorageBufferRange / 4 ||
+    if (!channels || channels > props.limits.maxComputeWorkGroupCount[1] ||
+        groups > props.limits.maxComputeWorkGroupCount[0] || input.size() > props.limits.maxStorageBufferRange / 4 ||
         output.size() > props.limits.maxStorageBufferRange / 8) {
         unavailable = true;
         return fail(error, "resident dispatch exceeds device limits");
@@ -1104,7 +1132,7 @@ bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
     const ResidentCopy copy{staging, state, write_second ? 0 : bytes, write_second ? bytes : 0, seed != nullptr};
     return transfer_buffer(device, src, input.data(), src.size, true, error) &&
            allocate_descriptor(pipeline, src, state, set, error) &&
-           submit_compute({{pipeline, set, push, groups, 1}}, error, nullptr, &copy) &&
+           submit_compute({{pipeline, set, push, groups, channels}}, error, nullptr, &copy) &&
            transfer_buffer(device, staging, output.data(), bytes, false, error);
 }
 
@@ -1113,6 +1141,7 @@ VulkanComputePipeline::~VulkanComputePipeline() { reset(); }
 void VulkanComputePipeline::reset() noexcept {
     if (context && context->ready()) {
         const VkDevice device = context->device();
+        if (fence) vkDestroyFence(device, fence, nullptr);
         if (command_pool) vkDestroyCommandPool(device, command_pool, nullptr);
         for (auto &buffer : scratch) destroy_buffer(*context, buffer);
         release_resident(*this);
@@ -1122,6 +1151,7 @@ void VulkanComputePipeline::reset() noexcept {
         if (set_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
         if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
     }
+    fence = VK_NULL_HANDLE;
     scratch = {};
     resident.clear();
     command_pool = VK_NULL_HANDLE;
@@ -1601,12 +1631,22 @@ bool VulkanForwardPipeline::backward_parameters_impl(
     const std::vector<float> &pixel_gradient_chw, int sh_degree,
     const VulkanForwardRetainedState *retained,
     std::vector<GaussianParameterGradient> &gradient, std::string &error) {
+    gradient.clear();
+    std::vector<ProjectedSplat> recomputed;
+    std::vector<ProjectedGradient> partials;
+    return backward_projected(cloud, cam, pixel_gradient_chw, sh_degree, retained, recomputed, partials, error) &&
+           chain_gradients(cloud, cam, sh_degree, retained ? retained->projected : recomputed, partials, gradient, error);
+}
+
+bool VulkanForwardPipeline::backward_projected(
+    const gaussian_cloud &cloud, const camera &cam,
+    const std::vector<float> &pixel_gradient_chw, int sh_degree,
+    const VulkanForwardRetainedState *retained, std::vector<ProjectedSplat> &recomputed,
+    std::vector<ProjectedGradient> &projected_gradient, std::string &error) {
     if (sh_degree < 0 || sh_degree > 3) {
-        gradient.clear();
         return fail(error, "SH degree must be between zero and three");
     }
     default_sh_degree_ = sh_degree;
-    std::vector<ProjectedSplat> recomputed;
     const auto &projected = retained ? retained->projected : recomputed;
     if (retained) {
         if (cam.width <= 0 || cam.height <= 0 ||
@@ -1616,7 +1656,6 @@ bool VulkanForwardPipeline::backward_parameters_impl(
             retained->background.x != clamp_f(cam.background.x, 0.0f, 1.0f) ||
             retained->background.y != clamp_f(cam.background.y, 0.0f, 1.0f) ||
             retained->background.z != clamp_f(cam.background.z, 0.0f, 1.0f)) {
-            gradient.clear();
             return fail(error, "retained forward state does not match the camera or model");
         }
         if (retained->bucket_token && retained->bucket_token != bucket_token_)
@@ -1629,7 +1668,7 @@ bool VulkanForwardPipeline::backward_parameters_impl(
             ? static_cast<std::size_t>(cam.width) * static_cast<std::size_t>(cam.height) : 0;
         if (pixels == 0 || pixel_gradient_chw.size() != 3 * pixels)
             return fail(error, "pixel gradient must contain exactly three planar RGB channels");
-        gradient.resize(cloud.items.size());
+        projected_gradient.clear();
         return true;
     }
     std::vector<ForwardGaussian> splats;
@@ -1638,7 +1677,6 @@ bool VulkanForwardPipeline::backward_parameters_impl(
     const vec3 background = v3(clamp_f(cam.background.x, 0.0f, 1.0f),
                                clamp_f(cam.background.y, 0.0f, 1.0f),
                                clamp_f(cam.background.z, 0.0f, 1.0f));
-    std::vector<ProjectedGradient> projected_gradient;
     const std::uint32_t tile_cols = (static_cast<std::uint32_t>(cam.width) + 15u) / 16u;
     const std::uint32_t tile_rows = (static_cast<std::uint32_t>(cam.height) + 7u) / 8u;
     if (!composite_backward.pipeline.context ||
@@ -1650,6 +1688,15 @@ bool VulkanForwardPipeline::backward_parameters_impl(
                                 retained && retained->bucket_token ? &projection.scratch[1] : nullptr))
         return false;
 
+    return true;
+}
+
+bool VulkanForwardPipeline::chain_gradients(
+    const gaussian_cloud &cloud, const camera &cam, int sh_degree,
+    const std::vector<ProjectedSplat> &projected, const std::vector<ProjectedGradient> &projected_gradient,
+    std::vector<GaussianParameterGradient> &gradient, std::string &error) {
+    if (projected.size() != cloud.items.size() || projected_gradient.size() != projected.size() ||
+        sh_degree < 0 || sh_degree > 3) return fail(error, "invalid projected gradients");
     CameraPushConstants camera_push{};
     if (!make_camera_push(cam, cloud.items.size(), camera_push, error)) return false;
     gradient.resize(cloud.items.size());
@@ -1857,10 +1904,38 @@ bool VulkanForwardPipeline::render_impl(const gaussian_cloud &cloud, const camer
         kRetainedBucketShift, clamp_f(cam.background.x, 0.0f, 1.0f),
         clamp_f(cam.background.y, 0.0f, 1.0f), clamp_f(cam.background.z, 0.0f, 1.0f)};
     std::vector<GpuGaussianProjection> projected(inputs.size());
+    // The preceding projection fence made this buffer host-readable. The three
+    // following passes only read it, so unpack it while they run.
+    auto unpack = [&] {
+        if (!transfer_buffer(context.device(), projected_buffer, projected.data(), projected_size, false, error))
+            return false;
+        retained.projected.clear();
+        retained.projected.reserve(projected.size());
+        for (std::size_t sorted_index = 0; sorted_index < projected.size(); ++sorted_index) {
+            const GpuGaussianProjection &src = projected[sorted_index];
+            ProjectedSplat item;
+            item.source_index = order[sorted_index];
+            item.value.mean_x = src.mean_conic_a_b[0];
+            item.value.mean_y = src.mean_conic_a_b[1];
+            item.value.conic_a = src.mean_conic_a_b[2];
+            item.value.conic_b = src.mean_conic_a_b[3];
+            item.value.conic_c = src.conic_c_depth_radius_opacity[0];
+            item.value.depth = src.conic_c_depth_radius_opacity[1];
+            item.value.radius = src.conic_c_depth_radius_opacity[2];
+            item.value.opacity = src.conic_c_depth_radius_opacity[3];
+            item.value.opacity_factor = src.opacity_factor[0];
+            item.value.color_r = src.color_visible[0];
+            item.value.color_g = src.color_visible[1];
+            item.value.color_b = src.color_visible[2];
+            item.value.visible = src.color_visible[3] > 0.5f ? 1u : 0u;
+            retained.projected.push_back(item);
+        }
+        return true;
+    };
     if (!submit_compute({{binning, emit_set, &bins, groups, 1},
                          {binning_emit, sort_set, &bins, tile_cols, tile_rows},
-                         {composite, composite_set, &composite_push, tile_cols, tile_rows}}, error, &retained_buffer) ||
-        !transfer_buffer(context.device(), projected_buffer, projected.data(), projected_size, false, error) ||
+                         {composite, composite_set, &composite_push, tile_cols, tile_rows}}, error,
+                        &retained_buffer, nullptr, unpack) ||
         !transfer_buffer(context.device(), tile_buffer, tile_words.data(), tile_size, false, error)) {
         return false;
     }
@@ -1898,27 +1973,6 @@ bool VulkanForwardPipeline::render_impl(const gaussian_cloud &cloud, const camer
     for (std::size_t i = 0; i < pixel_count; ++i)
         for (int c = 0; c < 3; ++c)
             retained.image_chw[c * pixel_count + i] = pixels[i * 4 + c];
-    retained.projected.clear();
-    retained.projected.reserve(projected.size());
-    for (std::size_t sorted_index = 0; sorted_index < projected.size(); ++sorted_index) {
-        const GpuGaussianProjection &src = projected[sorted_index];
-        ProjectedSplat item;
-        item.source_index = order[sorted_index];
-        item.value.mean_x = src.mean_conic_a_b[0];
-        item.value.mean_y = src.mean_conic_a_b[1];
-        item.value.conic_a = src.mean_conic_a_b[2];
-        item.value.conic_b = src.mean_conic_a_b[3];
-        item.value.conic_c = src.conic_c_depth_radius_opacity[0];
-        item.value.depth = src.conic_c_depth_radius_opacity[1];
-        item.value.radius = src.conic_c_depth_radius_opacity[2];
-        item.value.opacity = src.conic_c_depth_radius_opacity[3];
-        item.value.opacity_factor = src.opacity_factor[0];
-        item.value.color_r = src.color_visible[0];
-        item.value.color_g = src.color_visible[1];
-        item.value.color_b = src.color_visible[2];
-        item.value.visible = src.color_visible[3] > 0.5f ? 1u : 0u;
-        retained.projected.push_back(item);
-    }
     return true;
 }
 

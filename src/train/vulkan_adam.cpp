@@ -44,7 +44,11 @@ void refresh(gaussian_cloud &model, std::size_t i) {
 bool VulkanAdam::initialize(VulkanContext &context, std::string &error) {
     batches_.clear();
     reused_batches_ = 0;
-    return pipeline_.initialize(context, "adam.comp.spv", sizeof(Push), error);
+    if (!pipeline_.initialize(context, "adam.comp.spv", sizeof(Push), error)) return false;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
+    software_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    return true;
 }
 
 bool VulkanAdam::update(TrainingModelState &state,
@@ -67,7 +71,7 @@ bool VulkanAdam::update(TrainingModelState &state,
               c.entropy_probability_cutoff, c.normalized_penalty_limit, 0, 0, 0};
 
     // Keep each dispatch within Vulkan's minimum 65535 groups and 128 MiB per buffer.
-    constexpr Word batch = 32 * 1024;
+    const Word batch = software_ ? 32 * 1024 : batch_size(components);
     const auto count = (gradient.size() + batch - 1) / batch;
     if (count < batches_.size()) release_resident(pipeline_, count);
     batches_.resize(count);
@@ -171,12 +175,12 @@ bool VulkanAdam::update(TrainingModelState &state,
             }
         };
         transfer(true);
-        const Word groups = ((push.count + 31) / 32) * components;
+        const Word groups = (push.count + 31) / 32;
         if (!fallback) {
             push.read_base = cache.second ? elements : 0;
             push.write_base = cache.second ? 0 : elements;
             if (dispatch_resident(pipeline_, batch_index, input, seed ? &output : nullptr,
-                                  output, !cache.second, &push, groups, error, fallback)) {
+                                  output, !cache.second, &push, groups, components, error, fallback)) {
                 cache.second = !cache.second;
                 cache.resident = true;
                 if (!seed) ++reused_batches_;
@@ -192,7 +196,7 @@ bool VulkanAdam::update(TrainingModelState &state,
             push.read_base = Word(input.size());
             push.write_base = 0;
             input.insert(input.end(), output.begin(), output.end());
-            if (!dispatch_words(pipeline_, input, output, &push, groups, error)) return false;
+            if (!dispatch_words(pipeline_, input, output, &push, groups, error, components)) return false;
         }
         transfer(false);
     }

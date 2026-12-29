@@ -106,6 +106,8 @@ bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
         return false;
     }
     pipeline_.compact_box_mult = config.compact_box_mult;
+    if (!config_.overlap_gradients.has_value())
+        config_.overlap_gradients = device_type() != VK_PHYSICAL_DEVICE_TYPE_CPU;
     if (config_.resume_iteration > 0) {
         if (!training_checkpoint_load(config_.model_path, config_.resume_iteration, state_, error)) {
             pipeline_.reset();
@@ -272,10 +274,14 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
     std::vector<GaussianParameterGradient> accumulated(gaussian_count);
     double total_loss = 0.0;
     std::uint64_t draw = 8ull * iteration;
-    // Only CPU projection packing/sort runs ahead; GPU work and stateful
-    // gradient/statistics accumulation remain ordered while the model is read-only.
+    // Vulkan stays on the submitting thread. One ordered CPU consumer can trail it by one view.
     const float depth_scale = static_cast<float>(dataset_.scene_radius);
     std::future<PreparedProjection> pending;
+    std::future<std::string> consumer;
+    auto join_consumer = [&] {
+        if (consumer.valid()) error = consumer.get();
+        return error.empty();
+    };
     for (std::size_t index = 0; index < views.size(); ++index) {
         const TrainingCamera *target = camera_at_resolution(views[index], settings.resolution_index, error);
         if (!target) return false;
@@ -320,43 +326,60 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
         round_to_half_inplace(pixel_gradient);
         record.loss_ms += elapsed(loss_start);
         const auto backward_start = Clock::now();
-        std::vector<GaussianParameterGradient> view_gradient;
-        if (!pipeline_.backward_parameters_retained(state_.model, view, settings.sh_degree,
-                                                    retained, pixel_gradient, view_gradient, error))
-            return false;
+        std::vector<ProjectedGradient> partials;
+        std::vector<ProjectedSplat> unused;
+        if (!pipeline_.backward_projected(state_.model, view, pixel_gradient, settings.sh_degree,
+                                          &retained, unused, partials, error)) return false;
         record.backward_ms += elapsed(backward_start);
-        if (view_gradient.size() != gaussian_count)
-            return fail(error, "backward pass returned the wrong Gaussian gradient count");
-        for (std::size_t i = 0; i < gaussian_count; ++i)
-            add_gradient(accumulated[i], view_gradient[i]);
-        if (!settings.use_sparse_adam) {
-            for (const auto &splat : retained.projected)
-                if (splat.value.visible)
-                    accumulated[splat.source_index].render_mask = GaussianParameterGradient::RenderMask::Active;
-        }
-        if (settings.entropy_weight > 0) {
-            const auto visible = std::count_if(retained.projected.begin(), retained.projected.end(),
-                [](const ProjectedSplat &splat) { return splat.value.visible != 0; });
-            if (visible) {
-                const float reciprocal = 1.f / static_cast<float>(visible);
+        if (!join_consumer()) return false;
+        // Only host data crosses threads. The next render may overwrite all device scratch.
+        auto consume = [&, view, target, retained = std::move(retained), partials = std::move(partials),
+                        pixel_gradient = std::move(pixel_gradient)]() -> std::string {
+            std::string failure;
+            std::vector<GaussianParameterGradient> view_gradient;
+            if (!VulkanForwardPipeline::chain_gradients(state_.model, view, settings.sh_degree,
+                                                        retained.projected, partials, view_gradient, failure))
+                return failure;
+            for (std::size_t i = 0; i < gaussian_count; ++i)
+                add_gradient(accumulated[i], view_gradient[i]);
+            if (!settings.use_sparse_adam) {
                 for (const auto &splat : retained.projected)
-                    if (splat.value.visible) accumulated[splat.source_index].entropy_inverse_counts += reciprocal;
+                    if (splat.value.visible)
+                        accumulated[splat.source_index].render_mask = GaussianParameterGradient::RenderMask::Active;
             }
-        }
-        if (settings.collect_frequency_stats)
-            collect_structure_stats(state_, retained, view, target->target_rgb8, pixel_gradient,
-                                    dataset_.schedule.density, &view_gradient, config_.seed ^ draw++);
-        if (collect_statistics) {
-            const float inv_scale = 1.0f / pixel_gradient_scale(target->width * target->height);
-            for (const auto &splat : retained.projected) {
-                if (!splat.value.visible) continue;
-                const auto i = splat.source_index;
-                state_.densification_gradient_sum[i] += view_gradient[i].projected_mean_magnitude * inv_scale;
-                // Accumulate absolute-gradient norms, not the peak across views.
-                state_.densification_gradient_max[i] += view_gradient[i].projected_mean_abs_magnitude * inv_scale;
-                state_.densification_view_count[i] += 1.0f;
-                state_.adam[i].ever_visible = true;
+            if (settings.entropy_weight > 0) {
+                const auto visible = std::count_if(retained.projected.begin(), retained.projected.end(),
+                    [](const ProjectedSplat &splat) { return splat.value.visible != 0; });
+                if (visible) {
+                    const float reciprocal = 1.f / static_cast<float>(visible);
+                    for (const auto &splat : retained.projected)
+                        if (splat.value.visible) accumulated[splat.source_index].entropy_inverse_counts += reciprocal;
+                }
             }
+            if (settings.collect_frequency_stats)
+                collect_structure_stats(state_, retained, view, target->target_rgb8, pixel_gradient,
+                                        dataset_.schedule.density, &view_gradient, config_.seed ^ draw++);
+            if (collect_statistics) {
+                const float inv_scale = 1.0f / pixel_gradient_scale(target->width * target->height);
+                for (const auto &splat : retained.projected) {
+                    if (!splat.value.visible) continue;
+                    const auto i = splat.source_index;
+                    state_.densification_gradient_sum[i] += view_gradient[i].projected_mean_magnitude * inv_scale;
+                    // Accumulate absolute-gradient norms, not the peak across views.
+                    state_.densification_gradient_max[i] += view_gradient[i].projected_mean_abs_magnitude * inv_scale;
+                    state_.densification_view_count[i] += 1.0f;
+                    state_.adam[i].ever_visible = true;
+                }
+            }
+            return {};
+        };
+        if (*config_.overlap_gradients && index + 1 < views.size()) {
+            consumer = std::async(std::launch::async | std::launch::deferred, std::move(consume));
+            if (consumer.wait_for(std::chrono::seconds(0)) != std::future_status::deferred)
+                ++record.overlapped_views;
+        } else {
+            error = consume();
+            if (!error.empty()) return false;
         }
     }
     const auto optimizer_start = Clock::now();

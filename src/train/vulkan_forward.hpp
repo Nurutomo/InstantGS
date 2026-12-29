@@ -39,6 +39,7 @@ struct VulkanComputePipeline {
     // Dispatches are synchronous; these allocations are idle before each reuse.
     std::array<ComputeBuffer, 3> scratch{};
     std::vector<ComputeBuffer> resident;
+    VkFence fence = VK_NULL_HANDLE;
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
     VulkanContext *context = nullptr;
@@ -67,7 +68,7 @@ bool dispatch_words(VulkanComputePipeline &pipeline, std::vector<std::uint32_t> 
 bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
                        std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
                        std::vector<std::uint32_t> &output, bool write_second, const void *push,
-                       std::uint32_t groups, std::string &error, bool &unavailable);
+                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable);
 void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches = 0);
 
 struct ProjectedSplat {
@@ -141,6 +142,15 @@ PreparedProjection prepare_projection(const gaussian_cloud &cloud, const camera 
 
 struct VulkanForwardPipeline {
     float compact_box_mult = 1.0f;
+    bool backward_projected(const gaussian_cloud &cloud, const camera &cam,
+                            const std::vector<float> &pixel_gradient_chw, int sh_degree,
+                            const VulkanForwardRetainedState *retained,
+                            std::vector<ProjectedSplat> &recomputed,
+                            std::vector<ProjectedGradient> &projected_gradient, std::string &error);
+    static bool chain_gradients(const gaussian_cloud &cloud, const camera &cam, int sh_degree,
+                                const std::vector<ProjectedSplat> &projected,
+                                const std::vector<ProjectedGradient> &projected_gradient,
+                                std::vector<GaussianParameterGradient> &gradient, std::string &error);
     bool backward_parameters_impl(const gaussian_cloud &cloud, const camera &cam,
                                   const std::vector<float> &pixel_gradient_chw, int sh_degree,
                                   const VulkanForwardRetainedState *retained,

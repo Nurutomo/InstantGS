@@ -59,11 +59,14 @@ void check_tile_bins(instantgs::VulkanForwardPipeline &pipeline) {
     assert(pipeline.binning_emit.pipeline != VK_NULL_HANDLE);
     const auto pool = pipeline.projection.command_pool;
     const auto storage = pipeline.projection.scratch[0].memory;
-    assert(pool && storage);
+    const auto fence = pipeline.projection.fence;
+    assert(pool && storage && fence);
     rgb_image repeated_frame;
     assert(pipeline.run(cloud, cam, repeated_frame, error));
     assert(repeated_frame.rgb == image.rgb);
     assert(pipeline.projection.command_pool == pool);
+    assert(pipeline.projection.fence == fence);
+    assert(vkGetFenceStatus(pipeline.projection.context->device(), fence) == VK_SUCCESS);
     assert(pipeline.projection.scratch[0].memory == storage);
     {
         std::vector<instantgs::ProjectedSplat> projected;

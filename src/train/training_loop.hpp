@@ -26,12 +26,13 @@ struct TrainingConfig {
     std::string model_path;
     std::uint64_t resume_iteration = 0;
     bool prepare_next_view = true;
+    std::optional<bool> overlap_gradients;
 };
 
 struct TrainingIterationStats {
     int iteration = 0;
     int sh_degree = 0;
-    int views = 0;
+    int views = 0, overlapped_views = 0;
     double loss = 0.0;
     double update_ms = 0, submit_ms = 0, forward_ms = 0, loss_ms = 0, backward_ms = 0, optimizer_ms = 0;
     std::size_t gaussians = 0;
