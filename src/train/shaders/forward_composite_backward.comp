@@ -209,7 +209,8 @@ uint partial(uint tile, uint step) { return 11u * (image_info.gaussian_count + l
 
 // Two steps of 11 channels x 128 pixels = 11 KiB. Each channel has one
 // reducer so the additions follow the original row-major pixel order.
-shared float contributions[22][128];
+shared float contributions[22][129]; // Pad to avoid same-bank reads across channels.
+shared uint active_pixels[8];
 
 void process_bucket(uint bucket, uint lane) {
     // Upper bound handles empty tiles with repeated bucket offsets.
@@ -261,15 +262,15 @@ void process_bucket(uint bucket, uint lane) {
     uint pairs = tile_pair_count(tile);
     while (end > begin) {
         uint batch = min(2u, end - begin);
+        if (lane < 8u) active_pixels[lane] = 0u;
+        barrier();
         for (uint i = 0u; i < batch; ++i) {
             uint step = end - 1u - i;
             uint c = i * 11u;
             GaussianProjection g = load_gaussian(tile_splat_index(tile, pairs - 1u - step));
             float power, alpha;
-            if (step >= last || !evaluate(g, sample_position, power, alpha)) {
-                for (uint j = 0u; j < 11u; ++j) contributions[c+j][lane] = 0.0;
-                continue;
-            }
+            if (step >= last || !evaluate(g, sample_position, power, alpha)) continue;
+            atomicOr(active_pixels[i * 4u + lane / 32u], 1u << (lane % 32u));
             T = reverse_T(T, alpha);
             float weight = round_half(alpha * T);
             float difference = pixel_gradient_dot(round_half3(g.color), dlp, -rec);
@@ -293,7 +294,14 @@ void process_bucket(uint bucket, uint lane) {
         barrier();
         if (lane < 11u * batch) {
             precise float sum = 0.0;
-            for (uint p = 0u; p < 128u; ++p) sum += contributions[lane][p];
+            // Visit set bits in row-major order so rounding matches the dense sum.
+            for (uint word = 0u; word < 4u; ++word) {
+                uint mask = active_pixels[(lane / 11u) * 4u + word];
+                while (mask != 0u) {
+                    sum += contributions[lane][word * 32u + uint(findLSB(mask))];
+                    mask &= mask - 1u;
+                }
+            }
             output_data.values[partial(tile, end - 1u - lane / 11u) + lane % 11u] = sum;
         }
         barrier();

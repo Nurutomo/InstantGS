@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
+#include <thread>
 
 namespace instantgs {
 namespace {
@@ -88,8 +90,8 @@ bool VulkanAdam::update(TrainingModelState &state,
         bool seed = !cache.resident || output.size() != elements * 5;
         cache.resident = false; // Failed dispatches must never reuse a partially changed mirror.
         output.resize(elements * 5);
-        auto transfer = [&](bool upload) {
-            for (Word lane = 0; lane < push.count; ++lane) {
+        auto transfer_range = [&](bool upload, Word begin, Word end, bool dirty) {
+            for (Word lane = begin; lane < end; ++lane) {
                 const auto i = base + lane;
                 auto &a = state.adam[i];
                 auto &p = model.items[i].position;
@@ -107,8 +109,8 @@ bool VulkanAdam::update(TrainingModelState &state,
                         const Output src{value, m.first_moment, m.second_moment, pack(m),
                                          Word(m.active) | (Word(m.updated) << 1) | (exponent << 8)};
                         auto *previous = output.data() + index * 5;
-                        if (seed || std::memcmp(previous, &src, sizeof(src)) != 0) {
-                            seed = true;
+                        if (dirty || std::memcmp(previous, &src, sizeof(src)) != 0) {
+                            dirty = true;
                             std::memcpy(previous, &src, sizeof(src));
                         }
                     } else {
@@ -173,9 +175,25 @@ bool VulkanAdam::update(TrainingModelState &state,
                 }
                 if (!upload) { refresh(model, i); apply_ema(); }
             }
+            return dirty;
         };
-        transfer(true);
         const Word groups = (push.count + 31) / 32;
+        // Keep all lanes sharing an SH exponent on the same worker.
+        const Word workers = std::max(1u, std::min({4u, std::thread::hardware_concurrency(), groups / 128}));
+        auto transfer = [&](bool upload) {
+            std::future<bool> jobs[3];
+            Word begin = 0;
+            for (Word w = 1; w < workers; ++w) {
+                const Word end = (groups * w / workers) * 32;
+                jobs[w - 1] = std::async(std::launch::async | std::launch::deferred,
+                                         transfer_range, upload, begin, end, seed);
+                begin = end;
+            }
+            bool dirty = transfer_range(upload, begin, push.count, seed);
+            for (Word w = 1; w < workers; ++w) dirty |= jobs[w - 1].get();
+            return dirty;
+        };
+        seed = transfer(true);
         if (!fallback) {
             push.read_base = cache.second ? elements : 0;
             push.write_base = cache.second ? 0 : elements;

@@ -728,6 +728,15 @@ void test_retained_pixel_order(instantgs::VulkanContext &context) {
         assert(v.color_g == 68 && v.color_b == 68 && v.opacity == 136);
         assert(v.conic_a == -2992 && v.conic_b == -1904 && v.conic_c == -595);
     }
+    // Sparse contributors on both sides of 32-pixel boundaries, including lane 127.
+    std::fill(s.contributors.begin(), s.contributors.end(), 0u);
+    s.tile_max_contributor = {1, 0};
+    for (unsigned lane : {0u, 31u, 32u, 95u, 96u, 127u}) {
+        unsigned x = lane % 16, y = lane / 16;
+        s.contributors[2 * ((y / 2) * 17 + x) + y % 2] = 1u | (0x5400u << 17);
+    }
+    assert(backward.run_retained(splats, 17, 8, s.background, d, s, grad, error));
+    assert(grad.back().color_r == 0 && grad.back().color_g == 3);
 }
 
 int test_vulkan_or_visible_cpu_fallback() {

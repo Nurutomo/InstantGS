@@ -260,14 +260,14 @@ void shared_root_oracle(VulkanAdam &optimizer) {
 
 void residency(VulkanAdam &optimizer) {
     gaussian_cloud model;
-    constexpr int n = 33;
+    constexpr int n = 16385; // Multiple transfer ranges and a one-lane SH tail.
     model.items.resize(n);
     model.raw_dc.resize(n);
     model.raw_opacity.resize(n);
     model.raw_scale.resize(n);
     model.raw_rotation.resize(n, {1, 0, 0, 0});
     model.sh_rest.resize(n);
-    model.sh_rest_exponent.resize(2);
+    model.sh_rest_exponent.resize((n + 31) / 32);
     TrainingModelState state;
     std::string error;
     check(initialize_adam_state(model, state, error), error);
