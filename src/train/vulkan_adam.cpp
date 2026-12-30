@@ -1,5 +1,6 @@
 #include "vulkan_adam.hpp"
 #include "loss.hpp"
+#include "parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -428,7 +429,8 @@ bool VulkanAdam::update(TrainingModelState &state,
         };
         const Word groups = (push.count + 31) / 32;
         // Keep all lanes sharing an SH exponent on the same worker.
-        const Word workers = std::max(1u, std::min({4u, std::thread::hardware_concurrency(), groups / 128}));
+        const Word limit = static_cast<Word>(std::min<std::size_t>(4, cpu_worker_count()));
+        const Word workers = std::max(1u, std::min({limit, groups / 128}));
         auto transfer = [&](bool upload) {
             std::future<bool> jobs[3];
             Word begin = 0;
