@@ -1,6 +1,7 @@
 #include "vulkan_loss.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -9,9 +10,19 @@ namespace {
 struct Push {
     int width, height, first_row, rows, input_row, plane_size;
     float l1, dssim, l2, c1, c2, l1_scale, ssim_scale, l2_scale;
-    std::uint32_t report;
+    std::uint32_t report; // bit 0: write per-group loss, bit 1: round output gradient to FP16
 };
 static_assert(sizeof(Push) == 60);
+
+const float *byte_to_float_lut() {
+    static const auto lut = []() {
+        std::array<float, 256> table{};
+        for (int i = 0; i < 256; ++i)
+            table[static_cast<std::size_t>(i)] = quantize_normalized_byte(static_cast<std::uint8_t>(i));
+        return table;
+    }();
+    return lut.data();
+}
 } // namespace
 
 bool VulkanLoss::initialize(VulkanContext &context, std::string &error) {
@@ -35,8 +46,13 @@ bool VulkanLoss::initialize_compute(VulkanContext &context, std::string &error) 
 
 bool VulkanLoss::compute(const std::vector<float> &rendered, const TrainingCamera &camera,
                          const TrainingLossConfig &loss, std::vector<float> &gradient,
-                         std::string &error, float *value) {
-    if (cpu_) return compute_training_pixel_gradient(rendered, camera, loss, gradient, error, value);
+                         std::string &error, float *value, bool round_output_half) {
+    if (cpu_) {
+        if (!compute_training_pixel_gradient(rendered, camera, loss, gradient, error, value))
+            return false;
+        if (round_output_half) round_to_half_inplace(gradient);
+        return true;
+    }
     gradient.clear();
     const int width = camera.width, height = camera.height;
     const auto &w = loss.weights;
@@ -53,16 +69,11 @@ bool VulkanLoss::compute(const std::vector<float> &rendered, const TrainingCamer
         error = "invalid loss weights, SSIM constants or pixel gradient scale";
         return false;
     }
-    for (float f : rendered) {
-        if (!std::isfinite(f)) {
-            error = "rendered image contains a non-finite value";
-            return false;
-        }
-    }
     const float inv = 1.f / float(rendered.size()), scale = loss.pixel_gradient_scale;
     Push pc{width, height, 0, 0, 0, 0, w.lambda_l1, w.lambda_dssim, w.lambda_l2, w.c1, w.c2,
             w.lambda_l1 * inv * scale, -w.lambda_dssim * inv * scale,
-            2.f * w.lambda_l2 * inv * scale, value != nullptr};
+            2.f * w.lambda_l2 * inv * scale,
+            static_cast<std::uint32_t>(value != nullptr) | (round_output_half ? 2u : 0u)};
     // Split at tile rows to fit Vulkan's minimum dispatch and storage limits.
     const int cols = (width + 15) / 16;
     // Dispatch all RGB planes together when even the halo fits a 128 MiB SSBO.
@@ -81,13 +92,19 @@ bool VulkanLoss::compute(const std::vector<float> &rendered, const TrainingCamer
             pc.plane_size = (end - pc.input_row) * width;
             const auto start = std::size_t(pc.input_row) * width;
             input_.resize(2 * channels * pc.plane_size);
+            const float *lut = byte_to_float_lut();
             for (int c = 0; c < channels; ++c) {
                 auto *plane = input_.data() + 2 * c * pc.plane_size;
-                std::memcpy(plane, rendered.data() + (first + c) * pixels + start,
-                            pc.plane_size * sizeof(float));
-                // Preserve the CPU's exact zero L1 subgradient for matching pixels.
+                const float *src_plane = rendered.data() + (first + c) * pixels + start;
+                // Validate finiteness in the same pass as packing to avoid double-scanning rendered.
                 for (int i = 0; i < pc.plane_size; ++i) {
-                    const float target = quantize_normalized_byte(camera.target_rgb8[3 * (start + i) + first + c]);
+                    if (!std::isfinite(src_plane[i])) {
+                        gradient.clear();
+                        error = "rendered image contains a non-finite value";
+                        return false;
+                    }
+                    std::memcpy(plane + i, &src_plane[i], sizeof(float));
+                    const float target = lut[camera.target_rgb8[3 * (start + i) + first + c]];
                     std::memcpy(plane + pc.plane_size + i, &target, sizeof(float));
                 }
             }

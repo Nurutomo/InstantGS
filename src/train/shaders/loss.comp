@@ -73,10 +73,12 @@ void main() {
         }
         float diff = ab.x - ab.y;
         gradient += pc.l1Scale * sign(diff) + pc.l2Scale * diff;
+        if ((pc.report & 2u) != 0u)
+            gradient = unpackHalf2x16(packHalf2x16(vec2(gradient, 0.0))).x;
         result[(int(gl_WorkGroupID.y) * pc.rows + p.y - pc.firstRow) * pc.width + p.x] = gradient;
         loss = pc.l1 * abs(diff) + pc.l2 * diff * diff + pc.dssim * (1.0 - windows[index].ssim);
     }
-    if (pc.report != 0u) {
+    if ((pc.report & 1u) != 0u) {
         losses[lane] = loss;
         for (int stride = 64; stride > 0; stride /= 2) {
             barrier();

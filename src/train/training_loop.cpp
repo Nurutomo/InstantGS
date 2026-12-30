@@ -314,7 +314,10 @@ bool Trainer::step(int iteration, bool stream, std::string &error) {
         record.forward_ms += elapsed(forward_start);
         const auto loss_start = Clock::now();
         // The reference stores the training image and its backward input in FP16 planes.
-        round_to_half_inplace(retained.image_chw);
+        parallel_ranges(retained.image_chw.size(), [&](std::size_t begin, std::size_t end) {
+            for (std::size_t p = begin; p < end; ++p)
+                retained.image_chw[p] = round_to_half(retained.image_chw[p]);
+        });
 
         float view_loss = 0.0f;
 
@@ -323,10 +326,9 @@ bool Trainer::step(int iteration, bool stream, std::string &error) {
         TrainingLossConfig loss_config{
             config_.loss, pixel_gradient_scale(target->width * target->height)};
         std::vector<float> pixel_gradient;
-        if (!loss_->compute(retained.image_chw, *target, loss_config, pixel_gradient, error, &view_loss))
+        if (!loss_->compute(retained.image_chw, *target, loss_config, pixel_gradient, error, &view_loss, true))
             return false;
         total_loss += view_loss;
-        round_to_half_inplace(pixel_gradient);
         record.loss_ms += elapsed(loss_start);
         const auto backward_start = Clock::now();
         std::vector<ProjectedGradient> partials;

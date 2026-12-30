@@ -1276,13 +1276,17 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
                          pixel_gradient_chw.size()) / 14 ||
         splats.size() > std::numeric_limits<std::size_t>::max() / 9)
         return fail(error, "Vulkan backward model is too large");
-    for (const ForwardGaussian &g : splats) {
-        const float values[] = {g.mean_x, g.mean_y, g.conic_a, g.conic_b, g.conic_c,
-                                g.radius, g.opacity, g.color_r, g.color_g, g.color_b};
-        for (float value : values)
-            if (!std::isfinite(value)) return fail(error, "Gaussian projection contains non-finite values");
-        if (g.radius < 0.0f || g.opacity < 0.0f || g.opacity > 1.0f)
-            return fail(error, "Gaussian radius or opacity is outside the supported range");
+    // When device_projection is provided, the projections came straight from this frame's
+    // forward_project.comp run and are never uploaded from host memory.
+    if (!device_projection) {
+        for (const ForwardGaussian &g : splats) {
+            const float values[] = {g.mean_x, g.mean_y, g.conic_a, g.conic_b, g.conic_c,
+                                    g.radius, g.opacity, g.color_r, g.color_g, g.color_b};
+            for (float value : values)
+                if (!std::isfinite(value)) return fail(error, "Gaussian projection contains non-finite values");
+            if (g.radius < 0.0f || g.opacity < 0.0f || g.opacity > 1.0f)
+                return fail(error, "Gaussian radius or opacity is outside the supported range");
+        }
     }
     for (float value : pixel_gradient_chw)
         if (!std::isfinite(value)) return fail(error, "pixel gradient contains non-finite values");
@@ -2006,21 +2010,25 @@ bool VulkanForwardPipeline::render_impl(const gaussian_cloud &cloud, const camer
     }
     retained.tile_max_contributor.assign(tile_count, 0u);
     retained.contributors.assign((cam.height + 1u) / 2u * 2ull * cam.width, 0u);
+    retained.image_chw.resize(pixel_count * 3);
+    // Single pass over pixels to populate contributors, tile maxima, and planar image_chw.
     for (std::size_t i = 0; i < pixel_count; ++i) {
         const auto y = i / cam.width;
-        auto &word = retained.contributors[2 * ((y / 2) * cam.width + i % cam.width) + y % 2];
+        const auto x = i % cam.width;
+        auto &word = retained.contributors[2 * ((y / 2) * cam.width + x) + y % 2];
         std::memcpy(&word, &pixels[4 * i + 3], sizeof(word));
-        auto &maximum = retained.tile_max_contributor[(y / 8) * tile_cols + (i % cam.width) / 16];
-        maximum = std::max(maximum, word & 0x1ffffu);
-        if ((word & 0x1ffffu) == 0x1ffffu) return fail(error, "pixel contributor overflow");
+        auto &maximum = retained.tile_max_contributor[(y / 8) * tile_cols + x / 16];
+        const auto count = word & 0x1ffffu;
+        maximum = std::max(maximum, count);
+        if (count == 0x1ffffu) return fail(error, "pixel contributor overflow");
+        const std::size_t src = i * 4;
+        retained.image_chw[i] = pixels[src];
+        retained.image_chw[pixel_count + i] = pixels[src + 1];
+        retained.image_chw[2 * pixel_count + i] = pixels[src + 2];
     }
     retained.bucket_states = std::move(retained_states);
     retained.tile_words = std::move(tile_words);
     retained.total_buckets = total_buckets;
-    retained.image_chw.resize(pixel_count * 3);
-    for (std::size_t i = 0; i < pixel_count; ++i)
-        for (int c = 0; c < 3; ++c)
-            retained.image_chw[c * pixel_count + i] = pixels[i * 4 + c];
     return true;
 }
 
