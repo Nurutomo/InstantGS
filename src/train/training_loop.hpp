@@ -80,7 +80,6 @@ private:
     VulkanForwardPipeline pipeline_;
     std::optional<VulkanAdam> optimizer_;
     std::optional<VulkanLoss> loss_;
-    VulkanComputePipeline ema_;
     std::optional<VulkanPruneScorer> prune_scorer_;
     int ema_segment_steps_ = 1;
     bool ema_step(int steps, bool commit, std::string &error);

@@ -25,6 +25,12 @@ struct Output {
 };
 static_assert(sizeof(Output) == 20);
 
+Word float_bits(float value) {
+    Word bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 Word pack(const AdamElementState &m) {
     return m.first_moment_e4m3 | (Word(m.root_moment_e4m3) << 8) |
            (Word(std::uint8_t(m.first_moment_exponent)) << 16) |
@@ -47,10 +53,20 @@ bool VulkanAdam::initialize(VulkanContext &context, std::string &error) {
     pending_ = nullptr;
     batches_.clear();
     reused_batches_ = 0;
-    if (!pipeline_.initialize(context, "adam.comp.spv", sizeof(Push), error)) return false;
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
-    software_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    VkPhysicalDeviceSubgroupProperties subgroup{};
+    subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 props{};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &subgroup;
+    vkGetPhysicalDeviceProperties2(context.physical_device(), &props);
+    const VkSubgroupFeatureFlags needed =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool subgroup_reduce = (subgroup.supportedOperations & needed) == needed &&
+        subgroup.subgroupSize > 0 && subgroup.subgroupSize <= 32 &&
+        32 % subgroup.subgroupSize == 0;
+    const char *shader = subgroup_reduce ? "adam_subgroup.comp.spv" : "adam.comp.spv";
+    if (!pipeline_.initialize(context, shader, sizeof(Push), error)) return false;
+    software_ = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     return true;
 }
 
@@ -99,6 +115,122 @@ bool VulkanAdam::update(TrainingModelState &state,
         cache.resident = false; // Failed dispatches must never reuse a partially changed mirror.
         output.resize(elements * 5);
         auto transfer_range = [&](bool upload, Word begin, Word end, bool dirty) {
+            if (upload && reuse_device) {
+                // Resident deferred updates only need gradients; moments never leave the device.
+                for (Word lane = begin; lane < end; ++lane) {
+                    const Word i = base + lane;
+                    const auto &d = gradient[i];
+                    Word index = lane;
+                    input[elements + 2 * lane] = Word(d.render_mask);
+                    input[elements + 2 * lane + 1] = float_bits(d.entropy_inverse_counts);
+                    auto put = [&](float value) { input[index] = float_bits(value); index += push.count; };
+                    put(d.position.x); put(d.position.y); put(d.position.z);
+                    put(d.dc.x); put(d.dc.y); put(d.dc.z);
+                    put(d.opacity_logit);
+                    put(d.log_scale.x); put(d.log_scale.y); put(d.log_scale.z);
+                    for (int k = 0; k < 4; ++k) put(d.rotation[k]);
+                    for (int channel = 0; channel < 3; ++channel)
+                        for (Word j = 0; j < coefficients; ++j)
+                            put(d.sh_rest[channel * 15 + j]);
+                }
+                return false;
+            }
+            if (!upload && compact) {
+                for (Word lane = begin; lane < end; ++lane) {
+                    const Word i = base + lane;
+                    const float old_opacity = model.raw_opacity[i];
+                    const auto old_scale = model.raw_scale[i];
+                    auto read = [&](Word component, float &value) {
+                        std::memcpy(&value, &output[lane + component * push.count], sizeof(value));
+                    };
+                    auto &p = model.items[i].position;
+                    read(0, p.x); read(1, p.y); read(2, p.z);
+                    read(3, model.raw_dc[i][0]); read(4, model.raw_dc[i][1]); read(5, model.raw_dc[i][2]);
+                    read(6, model.raw_opacity[i]);
+                    read(7, model.raw_scale[i][0]); read(8, model.raw_scale[i][1]); read(9, model.raw_scale[i][2]);
+                    for (int k = 0; k < 4; ++k) read(10 + k, model.raw_rotation[i][k]);
+                    for (Word channel = 0; channel < 3; ++channel) {
+                        for (Word j = 0; j < coefficients; ++j) {
+                            const Word component = 14 + channel * coefficients + j;
+                            const Word word = output[lane + component * push.count];
+                            const Word k = channel * 15 + j;
+                            model.sh_rest[i][k] = std::int8_t(word & 255u);
+                            model.sh_rest_exponent[i / 32][k] = std::int8_t(word >> 8);
+                        }
+                    }
+                    refresh(model, i);
+                    if (ema_weight_ != 0.0f) {
+                        if (!state.ema_opacity_logits.empty()) {
+                            const float delta = model.raw_opacity[i] - old_opacity;
+                            state.ema_opacity_logits[i] = round_to_half(
+                                std::fma(-delta, ema_weight_, state.ema_opacity_logits[i]));
+                        }
+                        if (!state.ema_log_scale.empty()) for (int k = 0; k < 3; ++k) {
+                            const float delta = model.raw_scale[i][k] - old_scale[k];
+                            state.ema_log_scale[i][k] = round_to_half(
+                                std::fma(-delta, ema_weight_, state.ema_log_scale[i][k]));
+                        }
+                    }
+                }
+                return false;
+            }
+            if (!upload && !compact) {
+                for (Word lane = begin; lane < end; ++lane) {
+                    const Word i = base + lane;
+                    auto &a = state.adam[i];
+                    const float old_opacity = model.raw_opacity[i];
+                    const auto old_scale = model.raw_scale[i];
+                    auto load = [&](Word component, float &value, AdamElementState &m) {
+                        Output result;
+                        std::memcpy(&result, output.data() + 5 * (lane + component * push.count),
+                                    sizeof(result));
+                        value = result.parameter;
+                        m.first_moment = result.first;
+                        m.second_moment = result.second;
+                        m.first_moment_e4m3 = std::uint8_t(result.packed);
+                        m.root_moment_e4m3 = std::uint8_t(result.packed >> 8);
+                        m.first_moment_exponent = std::int8_t(result.packed >> 16);
+                        m.root_moment_exponent = std::int8_t(result.packed >> 24);
+                        m.active = (result.flags & 1u) != 0u;
+                        m.updated = (result.flags & 2u) != 0u;
+                        return result.flags;
+                    };
+                    auto &p = model.items[i].position;
+                    load(0, p.x, a.position[0]);
+                    load(1, p.y, a.position[1]);
+                    load(2, p.z, a.position[2]);
+                    for (int k = 0; k < 3; ++k) load(3 + k, model.raw_dc[i][k], a.dc[k]);
+                    load(6, model.raw_opacity[i], a.opacity);
+                    for (int k = 0; k < 3; ++k) load(7 + k, model.raw_scale[i][k], a.log_scale[k]);
+                    for (int k = 0; k < 4; ++k) load(10 + k, model.raw_rotation[i][k], a.rotation[k]);
+                    for (Word channel = 0; channel < 3; ++channel) {
+                        for (Word j = 0; j < coefficients; ++j) {
+                            const Word component = 14 + channel * coefficients + j;
+                            const Word k = channel * 15 + j;
+                            float value = 0.0f;
+                            const Word flags = load(component, value, a.sh_rest[k]);
+                            model.sh_rest[i][k] = std::int8_t(value);
+                            model.sh_rest_exponent[i / 32][k] = std::int8_t(flags >> 8);
+                        }
+                        for (Word j = coefficients; j < 15; ++j)
+                            a.sh_rest[channel * 15 + j].updated = false;
+                    }
+                    refresh(model, i);
+                    if (ema_weight_ != 0.0f) {
+                        if (!state.ema_opacity_logits.empty()) {
+                            const float delta = model.raw_opacity[i] - old_opacity;
+                            state.ema_opacity_logits[i] = round_to_half(
+                                std::fma(-delta, ema_weight_, state.ema_opacity_logits[i]));
+                        }
+                        if (!state.ema_log_scale.empty()) for (int k = 0; k < 3; ++k) {
+                            const float delta = model.raw_scale[i][k] - old_scale[k];
+                            state.ema_log_scale[i][k] = round_to_half(
+                                std::fma(-delta, ema_weight_, state.ema_log_scale[i][k]));
+                        }
+                    }
+                }
+                return false;
+            }
             for (Word lane = begin; lane < end; ++lane) {
                 const auto i = base + lane;
                 auto &a = state.adam[i];

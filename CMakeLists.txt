@@ -108,7 +108,7 @@ endif()
 
 set(INSTANTGS_SHADER_SOURCES
     src/train/shaders/adam.comp
-    src/train/shaders/ema.comp
+    src/train/shaders/adam_subgroup.comp
     src/train/shaders/loss.comp
     src/train/shaders/optimizer_prune.comp
     src/train/shaders/forward_project.comp
@@ -126,10 +126,14 @@ if(TARGET instantgs_vulkan)
     get_filename_component(symbol "${shader}" NAME_WE)
     string(APPEND shader_headers "#include \"${shader_name}.spv.inc\"\n")
     string(APPEND shader_entries "  if (name == \"${shader_name}.spv\") return {${symbol}, sizeof(${symbol})};\n")
+    set(shader_flags -V)
+    if(shader_name STREQUAL "adam_subgroup.comp")
+      list(APPEND shader_flags --target-env vulkan1.1)
+    endif()
     add_custom_command(
       OUTPUT "${shader_output}" "${shader_output}.inc"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
-      COMMAND "${GLSLANG_VALIDATOR}" -V "${CMAKE_CURRENT_SOURCE_DIR}/${shader}" -o "${shader_output}"
+      COMMAND "${GLSLANG_VALIDATOR}" ${shader_flags} "${CMAKE_CURRENT_SOURCE_DIR}/${shader}" -o "${shader_output}"
       COMMAND ${CMAKE_COMMAND} "-DINPUT=${shader_output}" "-DOUTPUT=${shader_output}.inc"
               "-DSYMBOL=${symbol}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${shader}" cmake/embed_shader.cmake

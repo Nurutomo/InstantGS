@@ -88,7 +88,6 @@ bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
     pipeline_.reset();
     optimizer_.reset();
     loss_.reset();
-    ema_.reset();
     prune_scorer_.reset();
     context_ = std::move(context);
     if (!context_.ready() && !context_.initialize(error)) {
@@ -140,8 +139,7 @@ bool Trainer::initialize(TrainingDataset dataset, gaussian_cloud initial_model,
     std::iota(state_.parent_index.begin(), state_.parent_index.end(), 0);
     if (!loss_.emplace().initialize(context_, error) ||
         !optimizer_.emplace().initialize(context_, error) ||
-        !prune_scorer_.emplace().initialize(context_, error) ||
-        !ema_.initialize(context_, "ema.comp.spv", 12, error)) return false;
+        !prune_scorer_.emplace().initialize(context_, error)) return false;
     target_cache_.resize(1 + dataset_.schedule.resolution_scales.size());
     initialized_ = true;
     return true;
@@ -470,33 +468,25 @@ bool Trainer::ema_step(int steps, bool commit, std::string &error) {
         return fail(error, "EMA state does not match the scheduled window");
     const int local = 1 + (steps - 1) % ema_segment_steps_;
     const float weight = static_cast<float>(std::pow(double(float(dataset_.schedule.ema_decay)), local));
-    struct Push { std::uint32_t count; float weight; std::uint32_t commit; };
-    constexpr std::size_t batch = 65535 * 64;
-    for (std::size_t base = 0; base < count; base += batch) {
-        const auto n = static_cast<std::uint32_t>(std::min(batch, count - base));
-        Push push{n, weight, commit};
-        std::vector<std::uint32_t> input(n * 8), output(n * 4);
-        for (std::size_t j = 0; j < n; ++j) {
-            const auto i = base + j;
-            auto *row = input.data() + j * 8;
-            std::memcpy(row, &state_.model.raw_opacity[i], 4);
-            std::memcpy(row + 1, state_.model.raw_scale[i].data(), 12);
-            std::memcpy(row + 4, &state_.ema_opacity_logits[i], 4);
-            std::memcpy(row + 5, state_.ema_log_scale[i].data(), 12);
-        }
-        if (!dispatch_words(ema_, input, output, &push, (n + 63) / 64, error)) return false;
-        auto &opacity = commit ? state_.model.raw_opacity : state_.ema_opacity_logits;
-        auto &scale = commit ? state_.model.raw_scale : state_.ema_log_scale;
-        for (std::size_t j = 0; j < n; ++j) {
-            const auto i = base + j;
-            std::memcpy(&opacity[i], output.data() + 4*j, 4);
-            std::memcpy(scale[i].data(), output.data() + 4*j + 1, 12);
+    parallel_ranges(count, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
             if (commit) {
-                state_.model.items[i].opacity = sigmoid_f(opacity[i]);
-                state_.model.items[i].scale = v3(std::exp(scale[i][0]), std::exp(scale[i][1]), std::exp(scale[i][2]));
+                const float opacity = std::fma(state_.ema_opacity_logits[i], weight,
+                                               state_.model.raw_opacity[i]);
+                state_.model.raw_opacity[i] = opacity;
+                state_.model.items[i].opacity = sigmoid_f(opacity);
+                for (int k = 0; k < 3; ++k)
+                    state_.model.raw_scale[i][k] = std::fma(state_.ema_log_scale[i][k], weight,
+                                                           state_.model.raw_scale[i][k]);
+                const auto &scale = state_.model.raw_scale[i];
+                state_.model.items[i].scale = v3(std::exp(scale[0]), std::exp(scale[1]), std::exp(scale[2]));
+            } else {
+                state_.ema_opacity_logits[i] = round_to_half(state_.ema_opacity_logits[i] * weight);
+                for (int k = 0; k < 3; ++k)
+                    state_.ema_log_scale[i][k] = round_to_half(state_.ema_log_scale[i][k] * weight);
             }
         }
-    }
+    });
     if (commit) {
         state_.ema_opacity_logits.clear();
         state_.ema_log_scale.clear();
