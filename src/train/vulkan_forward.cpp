@@ -180,7 +180,7 @@ bool create_pipeline(VulkanComputePipeline &pipeline, const std::string &shader_
     if (result != VK_SUCCESS) return fail(error, result_message("vkCreateShaderModule", result));
 
     const std::uint32_t binding_count =
-        shader_path == "adam.comp.spv" ? 3u :
+        (shader_path == "adam.comp.spv" || shader_path == "adam_subgroup.comp.spv") ? 3u :
         shader_path.find("forward_composite_backward.comp.spv") != std::string::npos ? 4u :
         shader_path.find("forward_composite.comp.spv") != std::string::npos ? 4u : 2u;
     pipeline.descriptor_binding_count = binding_count;
