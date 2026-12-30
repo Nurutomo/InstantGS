@@ -1,4 +1,5 @@
 #include "vulkan_forward.hpp"
+#include "parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,9 @@
 #include <cstring>
 #include <initializer_list>
 #include <functional>
+#include <future>
 #include <limits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -432,58 +435,75 @@ void pack_sorted_inputs(const gaussian_cloud &cloud, const camera &cam, int sh_d
     const std::size_t count = cloud.items.size();
     inputs.resize(count);
     order.resize(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const gaussian &g = cloud.items[i];
-        GpuGaussianInput &dst = inputs[i];
-        dst.position_opacity[0] = g.position.x;
-        dst.position_opacity[1] = g.position.y;
-        dst.position_opacity[2] = g.position.z;
-        dst.position_opacity[3] = i < cloud.raw_opacity.size() ? cloud.raw_opacity[i] : logit_f(g.opacity);
-        const std::array<float, 3> dc = i < cloud.raw_dc.size() ? cloud.raw_dc[i] :
-            std::array<float, 3>{{(g.color.x - 0.5f) / 0.2820947918f,
-                                 (g.color.y - 0.5f) / 0.2820947918f,
-                                 (g.color.z - 0.5f) / 0.2820947918f}};
-        vec3 activated = v3(g.color.x, g.color.y, g.color.z);
-        if (i < cloud.raw_dc.size()) {
-            activated = v3(0.5f + 0.2820947918f * dc[0], 0.5f + 0.2820947918f * dc[1],
-                           0.5f + 0.2820947918f * dc[2]);
-        }
-        if (sh_degree > 0)
-            activated = gaussian_sh_color(cloud, i, cam.eye, sh_degree);
-        dst.color_override[0] = activated.x;
-        dst.color_override[1] = activated.y;
-        dst.color_override[2] = activated.z;
-        dst.color_override[3] = sh_degree > 0 ? 1.0f : 0.0f;
-        dst.dc_scale_x[0] = dc[0]; dst.dc_scale_x[1] = dc[1]; dst.dc_scale_x[2] = dc[2];
-        const std::array<float, 3> scale = i < cloud.raw_scale.size() ? cloud.raw_scale[i] :
-            std::array<float, 3>{{std::log(std::max(g.scale.x, 1e-30f)),
-                                 std::log(std::max(g.scale.y, 1e-30f)),
-                                 std::log(std::max(g.scale.z, 1e-30f))}};
-        dst.dc_scale_x[3] = scale[0];
-        dst.scale_yz[0] = scale[1]; dst.scale_yz[1] = scale[2];
-        const std::array<float, 4> rotation = i < cloud.raw_rotation.size() ? cloud.raw_rotation[i] :
-            std::array<float, 4>{{g.rotation.w, g.rotation.x, g.rotation.y, g.rotation.z}};
-        for (int k = 0; k < 4; ++k) dst.rotation_wxyz[k] = rotation[k];
-        order[i] = i;
-    }
     const vec3 forward = v3normalize(v3sub(cam.target, cam.eye));
     const std::uint64_t tiles = static_cast<std::uint64_t>((cam.width + 15) / 16) *
                                 static_cast<std::uint64_t>((cam.height + 7) / 8);
     int packed_begin_bit = 0;
     for (std::uint64_t remaining = tiles; remaining; remaining >>= 1) ++packed_begin_bit;
     const int depth_bits = 32 - packed_begin_bit;
-    std::vector<std::uint32_t> depth_keys(count, 0u);
-    for (std::size_t i = 0; i < count; ++i) {
-        const float depth = v3dot(v3sub(cloud.items[i].position, cam.eye), forward);
-        if (depth_bits > 0 && depth_bits < 32)
-            depth_keys[i] = packed_depth_key(depth, depth_scale, depth_bits);
-    }
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        if (depth_keys[a] != depth_keys[b]) return depth_keys[a] > depth_keys[b];
-        return a > b;
+    const bool pack_keys = count <= static_cast<std::size_t>(UINT32_MAX);
+    // Descending (depth key, source index) is one descending 64-bit key.
+    std::vector<std::uint64_t> keys(pack_keys ? count : 0);
+    std::vector<std::uint32_t> depth_keys(pack_keys ? 0 : count, 0u);
+    parallel_ranges(count, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const gaussian &g = cloud.items[i];
+            GpuGaussianInput &dst = inputs[i];
+            dst.position_opacity[0] = g.position.x;
+            dst.position_opacity[1] = g.position.y;
+            dst.position_opacity[2] = g.position.z;
+            dst.position_opacity[3] = i < cloud.raw_opacity.size() ? cloud.raw_opacity[i] : logit_f(g.opacity);
+            const std::array<float, 3> dc = i < cloud.raw_dc.size() ? cloud.raw_dc[i] :
+                std::array<float, 3>{{(g.color.x - 0.5f) / 0.2820947918f,
+                                     (g.color.y - 0.5f) / 0.2820947918f,
+                                     (g.color.z - 0.5f) / 0.2820947918f}};
+            vec3 activated = v3(g.color.x, g.color.y, g.color.z);
+            if (i < cloud.raw_dc.size()) {
+                activated = v3(0.5f + 0.2820947918f * dc[0], 0.5f + 0.2820947918f * dc[1],
+                               0.5f + 0.2820947918f * dc[2]);
+            }
+            if (sh_degree > 0)
+                activated = gaussian_sh_color(cloud, i, cam.eye, sh_degree);
+            dst.color_override[0] = activated.x;
+            dst.color_override[1] = activated.y;
+            dst.color_override[2] = activated.z;
+            dst.color_override[3] = sh_degree > 0 ? 1.0f : 0.0f;
+            dst.dc_scale_x[0] = dc[0]; dst.dc_scale_x[1] = dc[1]; dst.dc_scale_x[2] = dc[2];
+            const std::array<float, 3> scale = i < cloud.raw_scale.size() ? cloud.raw_scale[i] :
+                std::array<float, 3>{{std::log(std::max(g.scale.x, 1e-30f)),
+                                     std::log(std::max(g.scale.y, 1e-30f)),
+                                     std::log(std::max(g.scale.z, 1e-30f))}};
+            dst.dc_scale_x[3] = scale[0];
+            dst.scale_yz[0] = scale[1]; dst.scale_yz[1] = scale[2];
+            const std::array<float, 4> rotation = i < cloud.raw_rotation.size() ? cloud.raw_rotation[i] :
+                std::array<float, 4>{{g.rotation.w, g.rotation.x, g.rotation.y, g.rotation.z}};
+            for (int k = 0; k < 4; ++k) dst.rotation_wxyz[k] = rotation[k];
+            const float depth = v3dot(v3sub(g.position, cam.eye), forward);
+            const std::uint32_t depth_key = depth_bits > 0 && depth_bits < 32
+                ? packed_depth_key(depth, depth_scale, depth_bits) : 0u;
+            if (pack_keys) keys[i] = (static_cast<std::uint64_t>(depth_key) << 32) | i;
+            else { depth_keys[i] = depth_key; order[i] = i; }
+        }
     });
     std::vector<GpuGaussianInput> sorted(count);
-    for (std::size_t i = 0; i < count; ++i) sorted[i] = inputs[order[i]];
+    if (pack_keys) {
+        std::sort(keys.begin(), keys.end(), std::greater<std::uint64_t>());
+        parallel_ranges(count, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const std::size_t source = static_cast<std::size_t>(keys[i] & 0xffffffffu);
+                order[i] = source;
+                sorted[i] = inputs[source];
+            }
+        });
+    } else {
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            if (depth_keys[a] != depth_keys[b]) return depth_keys[a] > depth_keys[b];
+            return a > b;
+        });
+        parallel_ranges(count, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) sorted[i] = inputs[order[i]];
+        });
+    }
     inputs.swap(sorted);
 }
 
@@ -1720,28 +1740,35 @@ bool VulkanForwardPipeline::chain_gradients(
         sh_degree < 0 || sh_degree > 3) return fail(error, "invalid projected gradients");
     CameraPushConstants camera_push{};
     if (!make_camera_push(cam, cloud.items.size(), camera_push, error)) return false;
-    gradient.resize(cloud.items.size());
-    for (std::size_t i = 0; i < projected.size(); ++i) {
-        const std::size_t source = projected[i].source_index;
-        if (source >= cloud.items.size()) {
+    gradient.assign(cloud.items.size(), {});
+    std::vector<std::uint8_t> seen(cloud.items.size(), 0);
+    for (const auto &item : projected) {
+        if (item.source_index >= cloud.items.size() || seen[item.source_index]) {
             gradient.clear();
             return fail(error, "projection returned an invalid source Gaussian index");
         }
-        chain_projection_gradient(read_gaussian_params(cloud, source), camera_push,
-                                  projected[i].value, projected_gradient[i], sh_degree > 0,
-                                  gradient[source]);
-        const auto &g = projected_gradient[i];
-        const bool signal = g.mean_x || g.mean_y || g.conic_a || g.conic_b || g.conic_c ||
-                            g.color_r || g.color_g || g.color_b || g.opacity;
-        using Mask = GaussianParameterGradient::RenderMask;
-        gradient[source].render_mask = projected[i].value.visible && signal ? Mask::Active : Mask::Inactive;
-        gradient[source].projected_mean_magnitude = std::hypot(
-            0.5f * cam.width * projected_gradient[i].mean_x, 0.5f * cam.height * projected_gradient[i].mean_y);
-        gradient[source].projected_mean_abs_magnitude = std::hypot(
-            0.5f * cam.width * projected_gradient[i].abs_x, 0.5f * cam.height * projected_gradient[i].abs_y);
-        chain_sh_gradient(cloud, source, cam, sh_degree, projected[i].value,
-                          projected_gradient[i], gradient[source]);
+        seen[item.source_index] = 1;
     }
+    auto process_range = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const std::size_t source = projected[i].source_index;
+            const auto &g = projected_gradient[i];
+            const bool parameter_signal = g.mean_x || g.mean_y || g.conic_a || g.conic_b || g.conic_c ||
+                                          g.color_r || g.color_g || g.color_b || g.opacity;
+            using Mask = GaussianParameterGradient::RenderMask;
+            gradient[source].render_mask = projected[i].value.visible && parameter_signal
+                ? Mask::Active : Mask::Inactive;
+            gradient[source].projected_mean_magnitude = std::hypot(
+                0.5f * cam.width * g.mean_x, 0.5f * cam.height * g.mean_y);
+            gradient[source].projected_mean_abs_magnitude = std::hypot(
+                0.5f * cam.width * g.abs_x, 0.5f * cam.height * g.abs_y);
+            if (!parameter_signal) continue;
+            chain_projection_gradient(read_gaussian_params(cloud, source), camera_push,
+                                      projected[i].value, g, sh_degree > 0, gradient[source]);
+            chain_sh_gradient(cloud, source, cam, sh_degree, projected[i].value, g, gradient[source]);
+        }
+    };
+    parallel_ranges(projected.size(), process_range, sh_degree > 0);
     error.clear();
     return true;
 }

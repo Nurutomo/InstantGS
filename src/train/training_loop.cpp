@@ -2,6 +2,7 @@
 
 #include "image.hpp"
 #include "python_random.hpp"
+#include "parallel.hpp"
 #include "structure_stats.hpp"
 #include <cstring>
 
@@ -344,8 +345,10 @@ bool Trainer::step(int iteration, bool stream, std::string &error) {
             if (!VulkanForwardPipeline::chain_gradients(state_.model, view, settings.sh_degree,
                                                         retained.projected, partials, view_gradient, failure))
                 return failure;
-            for (std::size_t i = 0; i < gaussian_count; ++i)
-                add_gradient(accumulated[i], view_gradient[i]);
+            parallel_ranges(gaussian_count, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; ++i)
+                    add_gradient(accumulated[i], view_gradient[i]);
+            });
             if (!settings.use_sparse_adam) {
                 for (const auto &splat : retained.projected)
                     if (splat.value.visible)

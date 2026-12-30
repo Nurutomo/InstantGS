@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -482,6 +483,83 @@ gaussian_cloud make_sh_model() {
     cloud.sh_rest_exponent.resize(1);
     for (int j = 0; j < 45; ++j) cloud.sh_rest_exponent[0][j] = -5;
     return cloud;
+}
+
+void test_projection_preparation_order() {
+    constexpr std::size_t count = 8192;
+    gaussian_cloud cloud = make_sh_model();
+    cloud.items.resize(count);
+    cloud.raw_dc.resize(count);
+    cloud.raw_opacity.resize(count);
+    cloud.raw_scale.resize(count);
+    cloud.raw_rotation.resize(count);
+    cloud.sh_rest.resize(count);
+    cloud.sh_rest_exponent.resize((count + 31) / 32);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float group = static_cast<float>(i % 16);
+        cloud.items[i] = {v3(0.1f * static_cast<float>(i % 7), -0.05f * static_cast<float>(i % 5),
+                             1.0f + 50.0f * group),
+                          v3(0.5f, 0.5f, 0.5f), v3(0.01f, 0.01f, 0.01f), {1, 0, 0, 0}, 0.5f};
+        cloud.sh_rest[i].fill(static_cast<std::int8_t>(static_cast<int>(i % 9) - 4));
+    }
+    cloud.sh_rest_exponent.assign((count + 31) / 32, {});
+    for (auto &exponent : cloud.sh_rest_exponent) exponent.fill(-5);
+    camera cam{};
+    cam.eye = v3(0.0f, 0.0f, 0.0f);
+    cam.target = v3(0.0f, 0.0f, 1.0f);
+    cam.up = v3(0.0f, 1.0f, 0.0f);
+    cam.width = 32; cam.height = 16; cam.fov_y = 0.7853982f;
+    const auto prepared = instantgs::prepare_projection(cloud, cam, 3, 1000.0f);
+    assert(prepared.order.size() == count && prepared.inputs.size() == count);
+    std::vector<std::size_t> expected(count);
+    std::iota(expected.begin(), expected.end(), 0);
+    std::sort(expected.begin(), expected.end(), [](std::size_t a, std::size_t b) {
+        return a % 16 != b % 16 ? a % 16 > b % 16 : a > b;
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+        assert(prepared.order[i] == expected[i]);
+        assert(prepared.inputs[i].position_opacity[0] ==
+               0.1f * static_cast<float>(expected[i] % 7));
+        assert(prepared.inputs[i].position_opacity[1] ==
+               -0.05f * static_cast<float>(expected[i] % 5));
+        assert(prepared.inputs[i].position_opacity[2] ==
+               1.0f + 50.0f * static_cast<float>(expected[i] % 16));
+    }
+}
+
+void test_chain_gradient_skips_inactive_splats() {
+    gaussian_cloud cloud = make_sh_model();
+    camera cam;
+    cam.eye = v3(0.25f, -0.15f, 3.0f);
+    cam.target = v3(0.0f, 0.0f, 0.0f);
+    cam.up = v3(0.0f, 1.0f, 0.0f);
+    cam.width = 4; cam.height = 4; cam.fov_y = 0.7853982f;
+    std::vector<instantgs::ProjectedSplat> projected(cloud.items.size());
+    std::vector<instantgs::ProjectedGradient> partials(cloud.items.size());
+    for (std::size_t i = 0; i < projected.size(); ++i) {
+        projected[i].source_index = i;
+        projected[i].value.visible = 1;
+        projected[i].value.opacity = 0.5f;
+        projected[i].value.color_r = 0.5f;
+        if (i == 0) partials[i].abs_x = 2.0f;
+        if (i == 1) partials[i].color_r = 0.25f;
+    }
+    std::vector<instantgs::GaussianParameterGradient> gradients;
+    std::string error;
+    assert(instantgs::VulkanForwardPipeline::chain_gradients(cloud, cam, 3, projected, partials, gradients, error));
+    assert(gradients.size() == cloud.items.size());
+    assert(gradients[0].render_mask == instantgs::GaussianParameterGradient::RenderMask::Inactive);
+    assert(gradients[0].position.x == 0.0f && gradients[0].sh_rest[0] == 0.0f);
+    assert(gradients[1].render_mask == instantgs::GaussianParameterGradient::RenderMask::Active);
+    assert(gradients[1].sh_rest[0] != 0.0f);
+    assert(gradients[0].projected_mean_abs_magnitude > 0.0f);
+    auto repeated = gradients;
+    assert(instantgs::VulkanForwardPipeline::chain_gradients(cloud, cam, 3, projected, partials, gradients, error));
+    for (std::size_t i = 0; i < gradients.size(); ++i) {
+        assert(gradients[i].render_mask == repeated[i].render_mask);
+        assert(gradients[i].position.x == repeated[i].position.x);
+        assert(gradients[i].sh_rest == repeated[i].sh_rest);
+    }
 }
 
 void test_sh_backward_finite_difference(instantgs::VulkanForwardPipeline &pipeline) {
@@ -1035,5 +1113,7 @@ int main() {
     assert(matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, "GPU"));
     assert(matches_backend(Backend::Vulkan, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, "GPU"));
     test_no_device_falls_back_to_cpu();
+    test_projection_preparation_order();
+    test_chain_gradient_skips_inactive_splats();
     return test_vulkan_or_visible_cpu_fallback();
 }
