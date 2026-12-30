@@ -685,10 +685,11 @@ void test_retained_reverse_buckets(instantgs::VulkanContext &context) {
     s.contributors[0] = 16u | (0x5000u << 17);
     run();
     assert(backward.processed_buckets == 1 && grad[16].color_b == 0);
+    assert(backward.queued_buckets == 1);
     assert(grad[15].color_b == 0.25f && std::isfinite(grad[0].opacity));
     s.tile_max_contributor[0] = s.contributors[0] = 0;
     run();
-    assert(backward.processed_buckets == 0);
+    assert(backward.processed_buckets == 0 && backward.queued_buckets == 0);
     for (const auto &g : grad) assert(g.color_b == 0 && g.opacity == 0);
 }
 

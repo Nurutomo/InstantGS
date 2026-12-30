@@ -7,13 +7,21 @@ struct State { float parameter, first, second; uint packed, flags; };
 layout(std430, binding = 0) readonly buffer Inputs { uint src[]; };
 // Separate halves avoid races between workgroups reading shared RGB histories.
 layout(std430, binding = 1) buffer States { State data[]; };
+layout(std430, binding = 2) writeonly buffer RenderParameters { uint parameters[]; };
 layout(push_constant) uniform Push {
     uint count, base, components, step, sparse;
     float beta1, beta2, correction1, correction2_sqrt, epsilon, threshold;
     float xyz_lr, dc_lr, opacity_lr, scale_lr, rotation_lr, sh_lr;
     float scale_penalty, entropy, cutoff, limit;
-    uint readBase, writeBase, fallback;
+    uint readBase, writeBase, fallback, compact;
 } pc;
+
+void storeState(uint index, bool sh, State a) {
+    data[pc.writeBase + index] = a;
+    // SH codes and their signed block exponents fit in a single word.
+    if (pc.compact != 0u) parameters[index] = sh ?
+        ((uint(int(a.parameter)) & 255u) | (a.flags & 0xff00u)) : floatBitsToUint(a.parameter);
+}
 
 State loadState(uint index) {
     if (pc.fallback == 0) return data[pc.readBase + index];
@@ -145,7 +153,7 @@ void main() {
     if (masked && blockUpdates == 0) {
         // Preserve the original SH code and exponent, clearing only the updated bit.
         a.flags &= ~2u;
-        data[pc.writeBase + index] = a;
+        storeState(index, sh, a);
         return;
     }
     uint packed = a.packed;
@@ -164,5 +172,5 @@ void main() {
         flags |= (uint(e) & 255u) << 8;
         value = clamp(floor(ldexp(value, -e) + uniformRound(parameterStream, pc.base + i)), -128.0, 127.0);
     }
-    data[pc.writeBase + index] = State(value, first, second, packed, flags);
+    storeState(index, sh, State(value, first, second, packed, flags));
 }

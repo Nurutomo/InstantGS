@@ -11,9 +11,13 @@ public:
         return (128u * 1024 * 1024 / (40u * components * 32u)) * 32u;
     }
     bool initialize(VulkanContext &context, std::string &error);
+    // A deferred sequence exclusively owns the parameters and moments until a full update.
+    // Finish it before changing topology, SH degree or exposing state to host clients.
     bool update(TrainingModelState &state, const std::vector<GaussianParameterGradient> &gradient,
                 std::uint64_t iteration, std::uint64_t total_iterations, int sh_degree,
-                const AdamConfig &config, std::string &error);
+                const AdamConfig &config, std::string &error, bool defer_moments = false);
+    void discard_state() { pending_ = nullptr; batches_.clear(); release_resident(pipeline_); }
+    bool moments_pending() const { return pending_ != nullptr; }
     void set_ema_weight(float weight) { ema_weight_ = weight; }
     // Number of batches updated without uploading parameters or moments in the last call.
     std::size_t reused_batches() const { return reused_batches_; }
@@ -26,6 +30,10 @@ private:
     VulkanComputePipeline pipeline_;
     std::vector<Batch> batches_;
     std::size_t reused_batches_ = 0;
+    const TrainingModelState *pending_ = nullptr;
+    std::uint64_t pending_step_ = 0;
+    std::size_t pending_count_ = 0;
+    std::uint32_t pending_components_ = 0;
     bool software_ = false;
     float ema_weight_ = 0.0f;
 };

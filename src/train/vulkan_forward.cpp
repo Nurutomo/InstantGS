@@ -177,6 +177,7 @@ bool create_pipeline(VulkanComputePipeline &pipeline, const std::string &shader_
     if (result != VK_SUCCESS) return fail(error, result_message("vkCreateShaderModule", result));
 
     const std::uint32_t binding_count =
+        shader_path == "adam.comp.spv" ? 3u :
         shader_path.find("forward_composite_backward.comp.spv") != std::string::npos ? 4u :
         shader_path.find("forward_composite.comp.spv") != std::string::npos ? 4u : 2u;
     pipeline.descriptor_binding_count = binding_count;
@@ -282,7 +283,7 @@ struct Dispatch {
 struct ResidentCopy {
     const Buffer &staging, &state;
     VkDeviceSize read_offset, write_offset;
-    bool seed;
+    bool seed, compact;
 };
 
 // Each distinct pipeline owns one descriptor set. Repeat a pipeline only with the same set.
@@ -364,8 +365,10 @@ bool submit_compute(std::initializer_list<Dispatch> passes, std::string &error,
         if (copy) {
             barrier(compute, VK_ACCESS_SHADER_WRITE_BIT, compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-            VkBufferCopy region{copy->write_offset, 0, copy->staging.size};
-            vkCmdCopyBuffer(command, copy->state.handle, copy->staging.handle, 1, &region);
+            if (!copy->compact) {
+                VkBufferCopy region{copy->write_offset, 0, copy->staging.size};
+                vkCmdCopyBuffer(command, copy->state.handle, copy->staging.handle, 1, &region);
+            }
         }
         barrier(compute | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1077,7 +1080,8 @@ bool dispatch_words(VulkanComputePipeline &pipeline, std::vector<std::uint32_t> 
     const bool ok = create_buffer(context, input.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, memory, src, error) &&
                     create_buffer(context, output.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, memory, dst, error) &&
                     transfer_buffer(device, src, input.data(), src.size, true, error) &&
-                    run_compute(pipeline, src, dst, push, groups, channels, error) &&
+                    run_compute(pipeline, src, dst, push, groups, channels, error,
+                                pipeline.descriptor_binding_count == 3 ? &dst : nullptr) &&
                     transfer_buffer(device, dst, output.data(), dst.size, false, error);
     return ok;
 }
@@ -1092,7 +1096,7 @@ void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches)
 bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
                        std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
                        std::vector<std::uint32_t> &output, bool write_second, const void *push,
-                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable) {
+                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable, bool compact) {
     unavailable = false;
     if (!pipeline.pipeline || !push || !groups || input.empty() || output.empty() ||
         (seed && seed->size() != output.size())) return fail(error, "invalid resident dispatch");
@@ -1116,7 +1120,7 @@ bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
     if (!create_buffer(context, bytes * 2, transfer | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, state, error) ||
         !create_buffer(context, input.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, src, error) ||
-        !create_buffer(context, bytes, transfer, host, staging, error)) {
+        !create_buffer(context, bytes, transfer | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, staging, error)) {
         unavailable = true;
         return false;
     }
@@ -1129,11 +1133,11 @@ bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
         vkUnmapMemory(device, staging.memory);
     }
     VkDescriptorSet set{};
-    const ResidentCopy copy{staging, state, write_second ? 0 : bytes, write_second ? bytes : 0, seed != nullptr};
+    const ResidentCopy copy{staging, state, write_second ? 0 : bytes, write_second ? bytes : 0, seed != nullptr, compact};
     return transfer_buffer(device, src, input.data(), src.size, true, error) &&
-           allocate_descriptor(pipeline, src, state, set, error) &&
+           allocate_descriptor(pipeline, src, state, set, error, &staging) &&
            submit_compute({{pipeline, set, push, groups, channels}}, error, nullptr, &copy) &&
-           transfer_buffer(device, staging, output.data(), bytes, false, error);
+           transfer_buffer(device, staging, output.data(), compact ? bytes / 5 : bytes, false, error);
 }
 
 VulkanComputePipeline::~VulkanComputePipeline() { reset(); }
@@ -1222,7 +1226,7 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
                                   const VulkanForwardRetainedState *retained,
                                   const ComputeBuffer *device_buckets, const ComputeBuffer *device_projection) {
     const float backward_compact_box_mult = retained ? retained->compact_box_mult : 1.0f;
-    processed_buckets = 0;
+    processed_buckets = queued_buckets = 0;
     gradient.clear();
     error.clear();
     if (!pipeline.context || !pipeline.context->ready() || pipeline.pipeline == VK_NULL_HANDLE)
@@ -1397,11 +1401,29 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
             live_buckets += (maximum + 15u) >> kRetainedBucketShift;
         }
         packed.push_back(live_pairs);
+        if (!live_buckets) {
+            gradient.resize(splats.size());
+            return true;
+        }
     }
     VulkanContext &context = *pipeline.context;
     auto &[input_buffer, output_buffer, retained_buffer] = pipeline.scratch;
     const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
+    // Only pay for a job list if it removes at least half the dispatches.
+    const bool compact = retained && live_buckets <= retained->total_buckets / 2 &&
+        packed.size() + 2ull * live_buckets <= props.limits.maxStorageBufferRange / 4;
+    if (compact) {
+        for (std::uint32_t tile = 0; tile < tile_count; ++tile) {
+            for (std::uint32_t step = 0; step < retained->tile_max_contributor[tile];
+                 step += 1u << kRetainedBucketShift) {
+                packed.push_back(tile);
+                packed.push_back(step);
+            }
+        }
+    }
     const VkDeviceSize input_size = packed.size() * sizeof(std::uint32_t);
     // Two queue counters, final gradients, then one partial per live pair.
     const VkDeviceSize result_size = (2 + splats.size() * 11) * sizeof(float);
@@ -1412,8 +1434,6 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
     }
     if (!device_buckets && backward_states.empty()) backward_states.resize(2);
     const VkDeviceSize retained_size = device_buckets ? device_buckets->size : backward_states.size() * sizeof(std::uint32_t);
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(context.physical_device(), &props);
     if (std::max({input_size, output_size, retained_size}) > props.limits.maxStorageBufferRange ||
         (splats.size()+127)/128 > props.limits.maxComputeWorkGroupCount[0])
         return fail(error, "backward queue exceeds Vulkan device limits");
@@ -1434,8 +1454,9 @@ bool VulkanCompositeBackward::run(const std::vector<ForwardGaussian> &splats,
     BackwardPushConstants push{width, height, static_cast<std::uint32_t>(splats.size()),
                                tile_cols, tile_rows, static_cast<std::uint32_t>(tile_words_offset),
                                static_cast<std::uint32_t>(pixel_gradient_offset), kRetainedBucketShift,
-                               retained ? 1u : 0u, work_offset, background.x, background.y, background.z,
-                               live_offsets, retained ? retained->total_buckets : 0u, 0u};
+                               compact ? 2u : retained ? 1u : 0u, work_offset, background.x, background.y, background.z,
+                               live_offsets, retained && !compact ? retained->total_buckets : live_buckets, 0u};
+    queued_buckets = push.bucket_count;
     auto gather = push;
     gather.gather = 1;
     const auto groups = retained ? std::clamp(push.bucket_count, 1u, props.limits.maxComputeWorkGroupCount[0])

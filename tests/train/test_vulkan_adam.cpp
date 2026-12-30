@@ -299,6 +299,19 @@ void residency(VulkanAdam &optimizer) {
     state = checkpoint;
     advance(false);
     advance(true);
+    auto expected = state;
+    const auto first = state.adam.back().position[0].first_moment;
+    for (int step = 4; step <= 6; ++step) {
+        check(adam_update(expected, gradients, step, 6, 1, {}, error), error);
+        check(optimizer.update(state, gradients, step, 6, 1, {}, error, step < 6), error);
+        check(optimizer.reused_batches() == 1, "resident sequence re-uploaded moments");
+        if (step < 6) check(state.adam.back().position[0].first_moment == first, "early moment readback");
+        near(expected.model.items.back().position.x, state.model.items.back().position.x);
+        check(expected.model.sh_rest == state.model.sh_rest &&
+              expected.model.sh_rest_exponent == state.model.sh_rest_exponent, "compact SH mismatch");
+    }
+    compare(expected.adam.back().position[0], state.adam.back().position[0]);
+    compare(expected.adam.back().sh_rest[0], state.adam.back().sh_rest[0]);
 }
 
 void resize_batches(VulkanAdam &optimizer, VulkanContext &context) {

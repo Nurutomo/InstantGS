@@ -212,16 +212,25 @@ uint partial(uint tile, uint step) { return 11u * (image_info.gaussian_count + l
 shared float contributions[22][129]; // Pad to avoid same-bank reads across channels.
 shared uint active_pixels[8];
 
-void process_bucket(uint bucket, uint lane) {
-    // Upper bound handles empty tiles with repeated bucket offsets.
-    uint lo = 0u, hi = image_info.tile_cols * image_info.tile_rows;
-    while (hi - lo > 1u) {
-        uint mid = lo + (hi - lo) / 2u;
-        if (tile_bucket_base(mid) <= bucket) lo = mid;
-        else hi = mid;
+void process_bucket(uint job, uint lane) {
+    uint tile, begin, bucket = job;
+    if (image_info.use_retained_state == 2u) {
+        // Compact jobs reference the original forward checkpoint, not the job index.
+        uint slot = image_info.live_offsets + image_info.tile_cols * image_info.tile_rows + 1u + job * 2u;
+        tile = input_data.words[slot];
+        begin = input_data.words[slot + 1u];
+        bucket = tile_bucket_base(tile) + (begin >> image_info.bucket_shift);
+    } else {
+        // Upper bound handles empty tiles with repeated bucket offsets.
+        uint lo = 0u, hi = image_info.tile_cols * image_info.tile_rows;
+        while (hi - lo > 1u) {
+            uint mid = lo + (hi - lo) / 2u;
+            if (tile_bucket_base(mid) <= bucket) lo = mid;
+            else hi = mid;
+        }
+        tile = lo;
+        begin = (bucket - tile_bucket_base(tile)) << image_info.bucket_shift;
     }
-    uint tile = lo;
-    uint begin = (bucket - tile_bucket_base(tile)) << image_info.bucket_shift;
     uint end = min(begin + (1u << image_info.bucket_shift), live_base(tile + 1u) - live_base(tile));
     if (begin >= end) return;
 

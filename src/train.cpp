@@ -247,12 +247,12 @@ int run_scene(const SceneRun &run) {
                         record.gaussians, static_cast<long long>(elapsed.count()), eta.c_str(), device, cadence);
             if (profile)
                 std::printf("[TRAIN_PROFILE] iter=%d views=%d asyncViews=%d updateMs=%.2f submitWaitMs=%.2f "
-                            "forwardMs=%.2f lossMs=%.2f backwardMs=%.2f optimizerMs=%.2f otherMs=%.2f "
+                            "forwardMs=%.2f lossMs=%.2f backwardMs=%.2f optimizerMs=%.2f otherMs=%.2f adamDeferred=%d "
                             "bufferMiB=%.2f deviceLocalMiB=%.2f\n",
                             record.iteration, record.views, record.overlapped_views, record.update_ms, record.submit_ms, record.forward_ms,
                             record.loss_ms, record.backward_ms, record.optimizer_ms,
                             record.update_ms - record.forward_ms - record.loss_ms - record.backward_ms - record.optimizer_ms,
-                            trainer.context().allocated_bytes / 1048576.0, trainer.context().local_bytes / 1048576.0);
+                            int(record.adam_deferred), trainer.context().allocated_bytes / 1048576.0, trainer.context().local_bytes / 1048576.0);
             if (record.iteration % 100 == 0 || record.iteration == 1)
                 std::printf("[ITER %d] loss %.6f Gaussians %zu\n", record.iteration, record.loss,
                             record.gaussians);
@@ -261,7 +261,7 @@ int run_scene(const SceneRun &run) {
             update_start = Clock::now(); // Exclude logging and checkpoint I/O from the ETA.
             return true;
         };
-        if (!trainer.run(error, progress) ||
+        if (!trainer.run_stream(error, progress, cadence) ||
             (resume_iteration != options.iterations && !save(options.iterations, error))) {
             std::fprintf(stderr, "instantgs train: %s\n", error.c_str());
             return 1;

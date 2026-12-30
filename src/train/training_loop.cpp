@@ -239,6 +239,10 @@ const TrainingCamera *Trainer::camera_at_resolution(std::size_t camera_index,
 }
 
 bool Trainer::run_iteration(int iteration, std::string &error) {
+    return step(iteration, false, error);
+}
+
+bool Trainer::step(int iteration, bool stream, std::string &error) {
     error.clear();
     if (!initialized_) return fail(error, "trainer is not initialized");
     if (iteration < 1 || iteration >= config_.iterations)
@@ -409,9 +413,14 @@ bool Trainer::run_iteration(int iteration, std::string &error) {
         ema_weight = static_cast<float>(std::pow(double(float(dataset_.schedule.ema_decay)), -local));
     }
     optimizer_->set_ema_weight(ema_weight);
+    // CPU topology changes and layout transitions require a complete moment snapshot.
+    const bool defer_moments = stream && !density_step.scheduled && iteration + 1 < config_.iterations &&
+        dataset_.schedule.settings[iteration + 1].sh_degree == settings.sh_degree &&
+        (state_.ema_opacity_logits.empty() || iteration - plan.tail_start < plan.window_steps);
     if (!optimizer_->update(state_, accumulated, static_cast<std::uint64_t>(iteration), total_iterations,
-                     settings.sh_degree, adam, error))
+                     settings.sh_degree, adam, error, defer_moments))
         return false;
+    record.adam_deferred = optimizer_->moments_pending();
     if (!state_.ema_opacity_logits.empty() &&
         iteration - dataset_.schedule.density_plan.tail_start >= dataset_.schedule.density_plan.window_steps &&
         !ema_step(iteration - plan.tail_start, true, error)) return false;
@@ -500,11 +509,16 @@ VkPhysicalDeviceType Trainer::device_type() const noexcept {
 }
 
 bool Trainer::run(std::string &error, const PostUpdate &after_update) {
+    return run_stream(error, after_update, after_update ? 1 : config_.iterations);
+}
+
+bool Trainer::run_stream(std::string &error, const PostUpdate &after_update, int checkpoint_interval) {
+    if (checkpoint_interval < 1) return fail(error, "checkpoint interval must be positive");
     error.clear();
     if (!initialized_) return fail(error, "trainer is not initialized");
     const int start = state_.iteration > 0 ? static_cast<int>(state_.iteration) + 1 : 1;
     for (int iteration = start; iteration < config_.iterations; ++iteration) {
-        if (!run_iteration(iteration, error)) return false;
+        if (!step(iteration, iteration % checkpoint_interval != 0, error)) return false;
         if (after_update && !after_update(history_.back(), error)) {
             if (error.empty()) error = "training post-update callback failed";
             return false;
@@ -527,6 +541,7 @@ bool Trainer::load_checkpoint(const std::string &model_path, int iteration,
         loaded.adam_step > loaded.iteration ||
         (loaded.adam_step != loaded.iteration && loaded.adam_step + 1 != loaded.iteration))
         return fail(error, "optimizer checkpoint is missing matching Adam step state");
+    optimizer_->discard_state();
     state_ = std::move(loaded);
     state_.parent_index.resize(state_.model.items.size());
     std::iota(state_.parent_index.begin(), state_.parent_index.end(), 0);
@@ -538,6 +553,8 @@ bool Trainer::load_checkpoint(const std::string &model_path, int iteration,
 
 bool Trainer::save_checkpoint(const std::string &model_path, int iteration,
                               std::string &error) const {
+    if (optimizer_ && optimizer_->moments_pending())
+        return fail(error, "checkpoint requires a synchronized Adam step");
     if (iteration < 1) return fail(error, "checkpoint iteration must be positive");
     return training_checkpoint_save(model_path, static_cast<std::uint64_t>(iteration), state_, error);
 }

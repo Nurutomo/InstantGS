@@ -33,6 +33,7 @@ struct TrainingIterationStats {
     int iteration = 0;
     int sh_degree = 0;
     int views = 0, overlapped_views = 0;
+    bool adam_deferred = false;
     double loss = 0.0;
     double update_ms = 0, submit_ms = 0, forward_ms = 0, loss_ms = 0, backward_ms = 0, optimizer_ms = 0;
     std::size_t gaussians = 0;
@@ -54,6 +55,8 @@ public:
     // Returning false stops training with the completed update intact and propagates error.
     using PostUpdate = std::function<bool(const TrainingIterationStats &, std::string &error)>;
     bool run(std::string &error, const PostUpdate &after_update = {});
+    // The progress callback must not access training state on deferred steps.
+    bool run_stream(std::string &error, const PostUpdate &progress, int checkpoint_interval);
     VulkanContext &context() noexcept { return context_; }
     VkPhysicalDeviceType device_type() const noexcept;
     bool run_iteration(int iteration, std::string &error);
@@ -69,6 +72,7 @@ public:
     const std::string &backend_status() const noexcept { return pipeline_.backend_status(); }
 
 private:
+    bool step(int iteration, bool stream, std::string &error);
     TrainingDataset dataset_;
     TrainingConfig config_;
     TrainingModelState state_;

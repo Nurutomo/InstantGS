@@ -68,7 +68,7 @@ bool dispatch_words(VulkanComputePipeline &pipeline, std::vector<std::uint32_t> 
 bool dispatch_resident(VulkanComputePipeline &pipeline, std::size_t batch_index,
                        std::vector<std::uint32_t> &input, const std::vector<std::uint32_t> *seed,
                        std::vector<std::uint32_t> &output, bool write_second, const void *push,
-                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable);
+                       std::uint32_t groups, std::uint32_t channels, std::string &error, bool &unavailable, bool compact);
 void release_resident(VulkanComputePipeline &pipeline, std::size_t keep_batches = 0);
 
 struct ProjectedSplat {
@@ -105,7 +105,7 @@ struct ProjectedGradient {
 };
 
 struct VulkanCompositeBackward {
-    std::uint32_t processed_buckets = 0;
+    std::uint32_t processed_buckets = 0, queued_buckets = 0;
     VulkanComputePipeline pipeline;
     bool initialize(VulkanContext &context, std::string &error);
     bool run(const std::vector<ForwardGaussian> &splats, std::uint32_t width,

@@ -164,6 +164,47 @@ void test_camera_lookahead() {
     }
 }
 
+void test_resident_training() {
+    Trainer reference, stream;
+    TrainingConfig config;
+    config.iterations = 13;
+    std::string error;
+    auto dataset = dataset_fixture(13);
+    assert(reference.initialize(dataset, model_fixture(), config, error));
+    assert(stream.initialize(dataset, model_fixture(), config, error));
+    const auto root = std::filesystem::temp_directory_path() /
+        ("instantgs_resident_" + std::to_string(std::random_device{}()));
+    assert(std::filesystem::create_directory(root));
+    bool deferred = false;
+    auto compare = [&](const TrainingIterationStats &record, std::string &message) {
+        assert(reference.run_iteration(record.iteration, message));
+        assert(reference.history().back().loss == record.loss);
+        deferred |= record.adam_deferred;
+        if (record.iteration == 5) assert(stream.save_checkpoint(root.string(), 5, message));
+        if (record.iteration % 5 == 0 || record.iteration == 12) {
+            assert(!record.adam_deferred);
+            assert(reference.state().model.sh_rest == stream.state().model.sh_rest);
+            assert(reference.state().model.raw_scale == stream.state().model.raw_scale);
+            for (std::size_t i = 0; i < reference.state().adam.size(); ++i) {
+                assert(reference.state().adam[i].opacity.second_moment == stream.state().adam[i].opacity.second_moment);
+                assert(reference.state().adam[i].sh_rest[0].first_moment == stream.state().adam[i].sh_rest[0].first_moment);
+            }
+        }
+        return true;
+    };
+    assert(stream.run_stream(error, compare, 5));
+    assert(deferred);
+    Trainer interrupted;
+    assert(interrupted.initialize(dataset, model_fixture(), config, error));
+    assert(!interrupted.run_stream(error, [](const auto &r, auto &) { return !r.adam_deferred; }, 5));
+    assert(!interrupted.save_checkpoint(root.string(), 1, error));
+    assert(interrupted.load_checkpoint(root.string(), 5, error));
+    assert(interrupted.run(error));
+    assert(interrupted.state().model.sh_rest == stream.state().model.sh_rest);
+    assert(interrupted.state().model.raw_scale == stream.state().model.raw_scale);
+    std::filesystem::remove_all(root);
+}
+
 void test_frequency_dimensions() {
     TrainingConfig config;
     config.iterations = 4;
@@ -464,6 +505,7 @@ int main() {
     test_initialize_rejects_empty_dataset();
     test_camera_batches();
     test_camera_lookahead();
+    test_resident_training();
     {
         auto dataset = dataset_fixture(10);
         dataset.eval_camera_count = 3;
