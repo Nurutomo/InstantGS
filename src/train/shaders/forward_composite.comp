@@ -45,6 +45,12 @@ vec3 round_half3(vec3 value) {
     return vec3(rg, b);
 }
 
+const uint kBatch = 32u;
+shared vec4 s_mean_conic_ab[kBatch];
+shared vec4 s_conic_c_dro[kBatch];
+shared vec4 s_color_visible[kBatch];
+shared uint s_any_alive;
+
 void main() {
     uint tile = gl_WorkGroupID.y * image_info.tile_cols + gl_WorkGroupID.x;
     uint range_base = tile * 3;
@@ -52,55 +58,82 @@ void main() {
     uint tile_count = tile_data.indices[range_base + 1];
     uint bucket_base = tile_data.indices[range_base + 2];
     uvec2 pixel = gl_GlobalInvocationID.xy;
-    if (pixel.x >= image_info.width || pixel.y >= image_info.height) return;
+    bool valid_pixel = pixel.x < image_info.width && pixel.y < image_info.height;
     uint pixel_index = pixel.y * image_info.width + pixel.x;
     uint local_pixel = (pixel.y % 8u) * 16u + (pixel.x % 16u);
+    uint swizzled_pixel = (local_pixel & ~31u) |
+                          ((local_pixel << 1u) & 30u) |
+                          ((local_pixel >> 4u) & 1u);
+    uint bucket_mask = (1u << image_info.bucket_shift) - 1u;
     vec2 sample_position = vec2(pixel) + vec2(0.5);
     // Match the reference PixelBlend state: FP16 transmittance/color at a 128x color scale.
     vec3 accumulated = vec3(0.0);
     float transmittance = 128.0;
     uint last = 0u;
     vec3 total = vec3(0.0);
+    bool done = !valid_pixel;
 
-    // Tile indices are far-to-near; compositing traverses near-to-far and retains bucket entry state.
-    for (uint step = 0; step < tile_count; ++step) {
-        uint group = tile_count - (step & ~15u) >= 16u ? 4u : 2u;
-        if (step % group == 0u && transmittance <= 128.0 / 8192.0) break;
-        if ((step & 63u) == 0u) {
-            total += accumulated;
-            accumulated = vec3(0.0);
+    // Tile indices are far-to-near; load 32 Gaussians at a time into shared memory
+    // with pre-rounded FP16 colors so all 128 lanes avoid redundant global loads.
+    for (uint base = 0u; base < tile_count; base += kBatch) {
+        if (local_pixel == 0u) s_any_alive = 0u;
+        barrier();
+        if (!done) s_any_alive = 1u;
+        barrier();
+        if (s_any_alive == 0u) break;
+
+        uint count = min(kBatch, tile_count - base);
+        if (local_pixel < count) {
+            uint position = tile_count - 1u - (base + local_pixel);
+            uint gaussian_index = tile_data.indices[pair_base + position];
+            GaussianProjection g = input_data.gaussians[gaussian_index];
+            s_mean_conic_ab[local_pixel] = g.mean_conic_a_b;
+            s_conic_c_dro[local_pixel] = g.conic_c_depth_radius_opacity;
+            s_color_visible[local_pixel] = vec4(round_half3(g.color_visible.xyz), g.color_visible.w);
         }
-        uint position = tile_count - 1u - step;
-        uint bucket = step >> image_info.bucket_shift;
-        if ((step & ((1u << image_info.bucket_shift) - 1u)) == 0u) {
-            uint swizzled_pixel = (local_pixel & ~31u) |
-                                  ((local_pixel << 1u) & 30u) |
-                                  ((local_pixel >> 4u) & 1u);
-            vec3 prefix = total + accumulated;
-            uint t_half = packHalf2x16(vec2(transmittance, prefix.r));
-            uint gb_half = packHalf2x16(prefix.gb);
-            retained_state.states[(bucket_base + bucket) * 128u + swizzled_pixel] =
-                uvec2(t_half, gb_half);
+        barrier();
+
+        for (uint k = 0u; k < count; ++k) {
+            if (done) continue;
+            uint step = base + k;
+            uint group = tile_count - (step & ~15u) >= 16u ? 4u : 2u;
+            if (step % group == 0u && transmittance <= 128.0 / 8192.0) {
+                done = true;
+                continue;
+            }
+            if ((step & 63u) == 0u) {
+                total += accumulated;
+                accumulated = vec3(0.0);
+            }
+            uint bucket = step >> image_info.bucket_shift;
+            if ((step & bucket_mask) == 0u) {
+                vec3 prefix = total + accumulated;
+                uint t_half = packHalf2x16(vec2(transmittance, prefix.r));
+                uint gb_half = packHalf2x16(prefix.gb);
+                retained_state.states[(bucket_base + bucket) * 128u + swizzled_pixel] =
+                    uvec2(t_half, gb_half);
+            }
+            vec4 cv = s_color_visible[k];
+            if (cv.w < 0.5) continue;
+            vec4 mcb = s_mean_conic_ab[k];
+            vec4 cro = s_conic_c_dro[k];
+            vec2 delta = sample_position - mcb.xy;
+            float power = -0.5 * (mcb.z * delta.x * delta.x +
+                                  2.0 * mcb.w * delta.x * delta.y +
+                                  cro.x * delta.y * delta.y);
+            // The reference rejects below 2^-8 in log2 space and stops at T = 128/8192.
+            if (power < -5.545177444479562) continue;
+            float alpha = cro.w * exp(power);
+            alpha = min(alpha, 0.99609375);
+            if (alpha < 0.00390625) continue;
+            alpha = unpackHalf2x16(packHalf2x16(vec2(alpha, 0.0))).x;
+            float weight = unpackHalf2x16(packHalf2x16(vec2(alpha * transmittance, 0.0))).x;
+            accumulated = round_half3(fma(cv.xyz, vec3(weight), accumulated));
+            transmittance = unpackHalf2x16(packHalf2x16(vec2(transmittance - weight, 0.0))).x;
+            last = step + 1u;
         }
-        uint gaussian_index = tile_data.indices[pair_base + position];
-        GaussianProjection g = input_data.gaussians[gaussian_index];
-        if (g.color_visible.w < 0.5) continue;
-        vec2 delta = sample_position - g.mean_conic_a_b.xy;
-        float power = -0.5 * (g.mean_conic_a_b.z * delta.x * delta.x +
-                              2.0 * g.mean_conic_a_b.w * delta.x * delta.y +
-                              g.conic_c_depth_radius_opacity.x * delta.y * delta.y);
-        // The reference rejects below 2^-8 in log2 space and stops at T = 128/8192.
-        if (power < -5.545177444479562) continue;
-        float alpha = g.conic_c_depth_radius_opacity.w * exp(power);
-        alpha = min(alpha, 0.99609375);
-        if (alpha < 0.00390625) continue;
-        alpha = unpackHalf2x16(packHalf2x16(vec2(alpha, 0.0))).x;
-        vec3 color = round_half3(g.color_visible.xyz);
-        float weight = unpackHalf2x16(packHalf2x16(vec2(alpha * transmittance, 0.0))).x;
-        accumulated = round_half3(fma(color, vec3(weight), accumulated));
-        transmittance = unpackHalf2x16(packHalf2x16(vec2(transmittance - weight, 0.0))).x;
-        last = step + 1u;
     }
+    if (!valid_pixel) return;
     vec3 background = vec3(image_info.background_r, image_info.background_g,
                            image_info.background_b);
     const float inv_scale = 1.0 / 128.0;

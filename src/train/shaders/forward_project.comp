@@ -50,14 +50,34 @@ void main() {
 
     GaussianInput g = input_data.gaussians[i];
     vec3 mean = g.position_opacity.xyz;
+    // Cull behind-camera, out-of-frustum, and near-transparent Gaussians before exp(scale) and rotation.
+    vec3 view = (camera.world_to_view * vec4(mean, 1.0)).xyz;
+    float z = view.z;
+    if (!(z > kNearPlane) || isnan(z) || isinf(z)) {
+        invalid(i);
+        return;
+    }
+    float inv_z = 1.0 / z;
+    float vx_z = view.x * inv_z;
+    float vy_z = view.y * inv_z;
+    float tan_x = camera.viewport.z;
+    float tan_y = camera.viewport.w;
+    if (abs(vx_z) > kFrustumGuard * tan_x || abs(vy_z) > kFrustumGuard * tan_y) {
+        invalid(i);
+        return;
+    }
     float opacity = clamp(1.0 / (1.0 + exp(-g.position_opacity.w)), 0.0, 1.0);
-    vec3 scale = exp(vec3(g.dc_scale_x.w, g.scale_yz.x, g.scale_yz.y));
+    if (!(opacity > 1.0 / 255.0)) {
+        invalid(i);
+        return;
+    }
     vec4 qraw = g.rotation_wxyz;
     float qnorm = length(qraw);
     if (!(qnorm > 1.0e-12) || isnan(qnorm) || isinf(qnorm)) {
         invalid(i);
         return;
     }
+    vec3 scale = exp(vec3(g.dc_scale_x.w, g.scale_yz.x, g.scale_yz.y));
     vec4 q = qraw / qnorm; // scalar-first: w, x, y, z
     float qw = q.x, qx = q.y, qy = q.z, qz = q.w;
     mat3 rotation = mat3(
@@ -65,32 +85,18 @@ void main() {
         2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx),
         2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy));
 
-    vec3 view = (camera.world_to_view * vec4(mean, 1.0)).xyz;
-    float z = view.z;
-    if (!(z > kNearPlane) || isnan(z) || isinf(z)) {
-        invalid(i);
-        return;
-    }
-    float tan_x = camera.viewport.z;
-    float tan_y = camera.viewport.w;
-    if (abs(view.x / z) > kFrustumGuard * tan_x || abs(view.y / z) > kFrustumGuard * tan_y ||
-        !(opacity > 1.0 / 255.0)) {
-        invalid(i);
-        return;
-    }
-
     float focal_x = camera.intrinsics.x;
     float focal_y = camera.intrinsics.y;
-    float ratio_x = clamp(view.x / z, -kFrustumGuard * tan_x, kFrustumGuard * tan_x);
-    float ratio_y = clamp(view.y / z, -kFrustumGuard * tan_y, kFrustumGuard * tan_y);
-    vec2 center = vec2(camera.intrinsics.z + focal_x * view.x / z,
-                       camera.intrinsics.w + focal_y * view.y / z);
+    float ratio_x = clamp(vx_z, -kFrustumGuard * tan_x, kFrustumGuard * tan_x);
+    float ratio_y = clamp(vy_z, -kFrustumGuard * tan_y, kFrustumGuard * tan_y);
+    vec2 center = vec2(camera.intrinsics.z + focal_x * vx_z,
+                       camera.intrinsics.w + focal_y * vy_z);
 
     vec3 right = normalize(vec3(camera.world_to_view[0][0], camera.world_to_view[1][0], camera.world_to_view[2][0]));
     vec3 down = normalize(vec3(camera.world_to_view[0][1], camera.world_to_view[1][1], camera.world_to_view[2][1]));
     vec3 forward = normalize(vec3(camera.world_to_view[0][2], camera.world_to_view[1][2], camera.world_to_view[2][2]));
-    vec3 t0 = right * (focal_x / z) - forward * (focal_x * ratio_x / z);
-    vec3 t1 = down * (focal_y / z) - forward * (focal_y * ratio_y / z);
+    vec3 t0 = right * (focal_x * inv_z) - forward * (focal_x * ratio_x * inv_z);
+    vec3 t1 = down * (focal_y * inv_z) - forward * (focal_y * ratio_y * inv_z);
     vec3 u0 = transpose(rotation) * (scale * t0);
     vec3 u1 = transpose(rotation) * (scale * t1);
     float unfiltered_c00 = dot(u0, u0);
@@ -106,9 +112,10 @@ void main() {
         invalid(i);
         return;
     }
-    float conic_a = c11 / det;
-    float conic_b = -c01 / det;
-    float conic_c = c00 / det;
+    float inv_det = 1.0 / det;
+    float conic_a = c11 * inv_det;
+    float conic_b = -c01 * inv_det;
+    float conic_c = c00 * inv_det;
     float largest_eigenvalue = 0.5 * (c00 + c11 + sqrt(max((c00 - c11) * (c00 - c11) +
                                                             4.0 * c01 * c01, 0.0)));
     float radius = 3.0 * sqrt(max(largest_eigenvalue, 0.0));
