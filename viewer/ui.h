@@ -1,8 +1,8 @@
 #pragma once
 
 #include "graphics.h"
-#include <string>
 
+struct GLFWwindow;
 struct ImFont;
 
 namespace igs {
@@ -27,27 +27,15 @@ struct OverlayFonts {
     ImFont* semibold;
 };
 
-}  // namespace igs
-
-
-struct GLFWwindow;
-
-namespace igs {
-
-class Presenter;
-struct VkCore;
-
 class Overlay {
 public:
-    void init(GLFWwindow* window, VkCore& vk, Presenter& presenter);
-    void set_image_count(uint32_t min_images);
+    void init(GLFWwindow* window, VkCore& vk, VkRenderPass pass);
     Action build(Panel& panel, int width, int height, int fb_width, int fb_height, double elapsed);
     void record(VkCommandBuffer cb);
     bool wants_mouse() const;
     bool close_popup();
     void shutdown();
 private:
-    bool ready_ = false;
     OverlayFonts fonts_{};
 };
 

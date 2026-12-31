@@ -24,17 +24,41 @@
 This repository contains the official implementation of InstantGS, which redesigns both the 3DGS training
 algorithm and its GPU execution.
 
+## News
+
+- **[Dec 2026]** InstantGS now supports Windows and training with Vulkan on NVIDIA, AMD and Intel GPUs.
+
 ## Installation
 
-Requires Linux, an NVIDIA GPU of compute capability 8.0 (Ampere) or newer and driver 575 or newer. The conda
-environment brings CUDA 12.9, PyTorch 2.8 and the compiler, so no system CUDA toolkit is needed; creating it
-compiles the CUDA extensions and the viewer for your GPU.
+InstantGS runs on Linux and Windows with either backend, selected automatically during installation:
+
+- **CUDA:** NVIDIA GPU, Ampere (RTX 30 series) or newer, driver 575 or newer
+- **Vulkan:** any other GPU with a Vulkan 1.3 driver
+
+On Windows, first install the [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_BuildTools.exe) with
+"Desktop development with C++".
+
+The conda environment includes all other dependencies, so no system CUDA toolkit or Vulkan SDK is needed.
 
 ```bash
 git clone https://github.com/jonggul2/InstantGS.git
 cd InstantGS
 conda env create --file environment.yml
 conda activate instantgs
+```
+
+To use Vulkan instead of CUDA on an NVIDIA GPU (18% slower training), replace the `conda env create` line with:
+
+Linux:
+
+```bash
+CONDA_OVERRIDE_CUDA=" " conda env create --file environment.yml
+```
+
+Windows:
+
+```bat
+cmd /c "set CONDA_OVERRIDE_CUDA= && conda env create --file environment.yml"
 ```
 
 ## Datasets
@@ -88,6 +112,12 @@ The benchmark settings per dataset:
 | Tanks&Temples: truck, train | `--compact_box_mult 0.7 --lambda_dssim 1` |
 | Deep Blending: drjohnson, playroom | `--compact_box_mult 0.25 --lambda_dssim 0.65` |
 
+To train several scenes in one run, put `--scene` before the arguments of each:
+
+```bash
+python train.py --scene -s data/tandt/truck -m output/truck --scene -s data/db/playroom -m output/playroom
+```
+
 ## Viewer
 
 An interactive Vulkan viewer for exploring trained scenes in real time.
@@ -108,12 +138,12 @@ Averages per benchmark on one RTX 5090. Time is the training time and N is the n
 
 | Method | Dataset | Time (s) | PSNR | SSIM | LPIPS | FPS | N |
 |---|---|---|---|---|---|---|---|
-| InstantGS | Mip-NeRF360 | 0.60 | 27.32 | 0.822 | 0.217 | 6765 | 1.5M |
-| | Tanks&Temples | 0.53 | 23.58 | 0.857 | 0.172 | 6810 | 0.8M |
-| | Deep Blending | 0.31 | 30.22 | 0.910 | 0.252 | 11214 | 0.8M |
-| InstantGS (Quality) | Mip-NeRF360 | 2.41 | 28.17 | 0.834 | 0.195 | 3683 | 3.3M |
-| | Tanks&Temples | 1.91 | 24.66 | 0.874 | 0.146 | 3671 | 1.8M |
-| | Deep Blending | 1.07 | 30.45 | 0.914 | 0.233 | 7567 | 1.6M |
+| InstantGS | Mip-NeRF360 | 0.46 | 27.32 | 0.822 | 0.217 | 10070 | 1.5M |
+| | Tanks&Temples | 0.39 | 23.58 | 0.857 | 0.172 | 9764 | 0.8M |
+| | Deep Blending | 0.23 | 30.21 | 0.910 | 0.252 | 15581 | 0.8M |
+| InstantGS (Quality) | Mip-NeRF360 | 1.87 | 28.16 | 0.834 | 0.195 | 5239 | 3.3M |
+| | Tanks&Temples | 1.42 | 24.66 | 0.874 | 0.146 | 4834 | 1.8M |
+| | Deep Blending | 0.80 | 30.44 | 0.914 | 0.233 | 10710 | 1.6M |
 
 ## Citation
 

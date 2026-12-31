@@ -1,4 +1,3 @@
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import os
 from PIL import Image
@@ -25,11 +24,9 @@ class ImageWriter:
             directory = os.path.join(set_dir, folder)
             os.makedirs(directory, exist_ok=True)
             remove_frames(directory)
-        workers = worker_count(len(self.folders) * frame_count)
-        self.executor = ThreadPoolExecutor(max_workers=workers)
+        self.executor = ThreadPoolExecutor(max_workers=worker_count(len(self.folders) * frame_count))
         self.set_dir = set_dir
-        self.futures = deque()
-        self.max_pending = 4 * workers
+        self.futures = []
 
     def __enter__(self):
         return self
@@ -40,20 +37,16 @@ class ImageWriter:
             for folder in self.folders:
                 remove_frames(os.path.join(self.set_dir, folder))
 
-    def save(self, image, path):
-        self.futures.append(self.executor.submit(self.write_png, image, path))
-        if len(self.futures) >= self.max_pending:
-            self.futures.popleft().result()
-
-    def save_frames(self, filenames, renderings, views):
-        rendered_folder, target_folder = self.folders
-        for filename, rendering, view in zip(filenames, renderings, views):
-            self.save(rendering, os.path.join(self.set_dir, rendered_folder, filename))
-            self.save(view.original_image, os.path.join(self.set_dir, target_folder, filename))
+    def save_frames(self, offset, renderings, views):
+        for index, (rendering, view) in enumerate(zip(renderings, views), offset):
+            for folder, image in zip(self.folders, (rendering, view.original_image)):
+                path = os.path.join(self.set_dir, folder, frame_filename(index))
+                self.futures.append(self.executor.submit(self.write_png, image, path))
 
     def wait(self):
-        while self.futures:
-            self.futures.popleft().result()
+        for future in self.futures:
+            future.result()
+        self.futures.clear()
 
     def write_png(self, image, path):
         Image.fromarray(image_ops.png_pixels(image).numpy()).save(path)

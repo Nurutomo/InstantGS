@@ -1,50 +1,22 @@
 #include "graphics.h"
-
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
+#include "common/constants.h"
 
 namespace igs {
 namespace {
 
+constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+
 struct Uniforms {
     float view[16], projection[4], pixel[2];
-    float point_size, ellipsoid_scale, camera_scale;
-};
-
-struct Vertex {
-    float xyz[3], rgb[3];
+    float ellipsoid_scale, camera_scale;
 };
 
 struct Ellipsoid {
-    Vertex vertex;
+    Point vertex;
     float radius[3], rotation[4];
-};
-
-struct Shader {
-    VkDevice device;
-    VkShaderModule module = VK_NULL_HANDLE;
-
-    Shader(VkDevice d, const char* name) : device(d) {
-        const auto path = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "shaders" / name;
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        const std::streamoff bytes = file.tellg();
-        if (bytes <= 0 || bytes % 4)
-            throw std::runtime_error(bytes < 0 ? std::string(std::strerror(errno)) + ": '" + path.string() + "'"
-                                               : path.string() + ": size must be a positive multiple of 4, got " +
-                                                     std::to_string(bytes));
-        std::vector<uint32_t> code(bytes / 4);
-        if (!file.seekg(0).read(reinterpret_cast<char*>(code.data()), bytes))
-            throw std::runtime_error(std::string(std::strerror(errno)) + ": '" + path.string() + "'");
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        ci.codeSize = bytes;
-        ci.pCode = code.data();
-        vk_check(vkCreateShaderModule(device, &ci, nullptr, &module), "create shader module");
-    }
-    ~Shader() { vkDestroyShaderModule(device, module, nullptr); }
 };
 
 VkPipeline pipeline(VkDevice device, VkRenderPass pass, VkPipelineLayout layout, bool lines, bool ellipsoids) {
@@ -60,11 +32,11 @@ VkPipeline pipeline(VkDevice device, VkRenderPass pass, VkPipelineLayout layout,
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fs.module;
     VkVertexInputBindingDescription binding{};
-    binding.stride = ellipsoids ? sizeof(Ellipsoid) : sizeof(Vertex);
+    binding.stride = ellipsoids ? sizeof(Ellipsoid) : sizeof(Point);
     binding.inputRate = lines ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE;
     VkVertexInputAttributeDescription attrs[] = {
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, xyz)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, rgb)},
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Point, xyz)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Point, rgb)},
         {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Ellipsoid, radius)},
         {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Ellipsoid, rotation)},
     };
@@ -108,12 +80,12 @@ VkPipeline pipeline(VkDevice device, VkRenderPass pass, VkPipelineLayout layout,
     ci.layout = layout;
     ci.renderPass = pass;
     VkPipeline result;
-    vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &result), "graphics pipeline");
+    vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &result), "vkCreateGraphicsPipelines");
     return result;
 }
 
-void frustum(Vertex* out, const CameraEntry& camera) {
-    Vertex corners[5]{};
+void frustum(Point* out, const CameraEntry& camera) {
+    Point corners[5]{};
     for (int i = 0; i < 5; ++i) {
         double x = (i == 1 || i == 2 ? 1 : -1) * camera.width / (2 * camera.fx);
         double y = (i >= 2 ? 1 : -1) * camera.height / (2 * camera.fy);
@@ -136,11 +108,11 @@ Ellipsoid ellipsoid(const PlyGaussians& ply, size_t i) {
     for (int k = 0; k < 3; ++k) {
         const size_t j = 3 * i + k;
         e.vertex.xyz[k] = ply.xyz[j];
-        e.vertex.rgb[k] = std::clamp(0.5f + 0.282094792f * ply.f_dc[j], 0.f, 1.f);
+        e.vertex.rgb[k] = std::clamp(0.5f + SH_C0 * ply.f_dc[j], 0.f, 1.f);
         e.radius[k] = std::exp(ply.scale[j]);
     }
     const float* q = ply.rotation.data() + 4 * i;
-    float norm = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+    float norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
     if (norm > 0)
         for (int k = 0; k < 4; ++k) e.rotation[k] = q[k] / norm;
     else e.rotation[0] = 1;
@@ -150,28 +122,47 @@ Ellipsoid ellipsoid(const PlyGaussians& ply, size_t i) {
 }  // namespace
 
 void GraphicsTarget::create(VkCore& vk, VkFormat format, VkExtent2D size, const std::vector<VkImageView>& views) {
+    create_depth(vk, size);
+    create_pass(vk.device, format);
+    buffers.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        VkImageView attachments[] = {views[i], depth_view};
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = pass;
+        fb.attachmentCount = 2;
+        fb.pAttachments = attachments;
+        fb.width = size.width;
+        fb.height = size.height;
+        fb.layers = 1;
+        vk_check(vkCreateFramebuffer(vk.device, &fb, nullptr, &buffers[i]), "vkCreateFramebuffer");
+    }
+}
+
+void GraphicsTarget::create_depth(VkCore& vk, VkExtent2D size) {
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
-    image.format = VK_FORMAT_D32_SFLOAT;
+    image.format = kDepthFormat;
     image.extent = {size.width, size.height, 1};
     image.mipLevels = image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    vk_check(vkCreateImage(vk.device, &image, nullptr, &depth), "depth image");
+    vk_check(vkCreateImage(vk.device, &image, nullptr, &depth), "vkCreateImage");
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(vk.device, depth, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = vk.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    vk_check(vkAllocateMemory(vk.device, &ai, nullptr, &memory), "depth memory");
-    vk_check(vkBindImageMemory(vk.device, depth, memory, 0), "bind depth image");
+    vk_check(vkAllocateMemory(vk.device, &ai, nullptr, &memory), "vkAllocateMemory");
+    vk_check(vkBindImageMemory(vk.device, depth, memory, 0), "vkBindImageMemory");
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = depth;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = image.format;
     vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    vk_check(vkCreateImageView(vk.device, &vi, nullptr, &depth_view), "depth view");
+    vk_check(vkCreateImageView(vk.device, &vi, nullptr, &depth_view), "vkCreateImageView");
+}
 
+void GraphicsTarget::create_pass(VkDevice device, VkFormat format) {
     VkAttachmentDescription att[2]{};
     for (auto& a : att) {
         a.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -182,7 +173,7 @@ void GraphicsTarget::create(VkCore& vk, VkFormat format, VkExtent2D size, const 
     att[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[0].initialLayout = att[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    att[1].format = image.format;
+    att[1].format = kDepthFormat;
     att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -215,19 +206,7 @@ void GraphicsTarget::create(VkCore& vk, VkFormat format, VkExtent2D size, const 
     rp.pSubpasses = &sub;
     rp.dependencyCount = 2;
     rp.pDependencies = deps;
-    vk_check(vkCreateRenderPass(vk.device, &rp, nullptr, &pass), "geometry pass");
-    buffers.resize(views.size());
-    for (size_t i = 0; i < views.size(); ++i) {
-        VkImageView attachments[] = {views[i], depth_view};
-        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        fb.renderPass = pass;
-        fb.attachmentCount = 2;
-        fb.pAttachments = attachments;
-        fb.width = size.width;
-        fb.height = size.height;
-        fb.layers = 1;
-        vk_check(vkCreateFramebuffer(vk.device, &fb, nullptr, &buffers[i]), "geometry framebuffer");
-    }
+    vk_check(vkCreateRenderPass(device, &rp, nullptr, &pass), "vkCreateRenderPass");
 }
 
 void GraphicsTarget::destroy(VkDevice device) {
@@ -254,7 +233,6 @@ void Graphics::destroy() {
         vkFreeMemory(vk_->device, batch.memory, nullptr);
     }
     vkDestroyPipelineLayout(vk_->device, layout_, nullptr);
-    *this = {};
 }
 
 void Graphics::prepare(Layer layer, VkRenderPass pass) {
@@ -263,37 +241,50 @@ void Graphics::prepare(Layer layer, VkRenderPass pass) {
     const size_t count = layer == Cameras ? 16 * model_->train_cameras.size()
                         : layer == Cloud ? points_->size() : size_t(ply_->count);
     if (!count) return;
-    if (count > UINT32_MAX) throw std::runtime_error("too many vertices for one draw");
     batch.count = uint32_t(count);
     batch.pipeline = pipeline(vk_->device, pass, layout_, layer == Cameras, layer == Ellipsoids);
 
-    // Write directly to the mapped vertex buffer. Each ellipsoid uses one instance
-    // independent of its screen area, with no auxiliary CPU mesh or index array.
-    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer.size = count * (layer == Ellipsoids ? sizeof(Ellipsoid) : sizeof(Vertex));
-    buffer.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    vk_check(vkCreateBuffer(vk_->device, &buffer, nullptr, &batch.vertices), "geometry buffer");
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(vk_->device, batch.vertices, &req);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = vk_->memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    vk_check(vkAllocateMemory(vk_->device, &ai, nullptr, &batch.memory), "geometry memory");
-    vk_check(vkBindBufferMemory(vk_->device, batch.vertices, batch.memory, 0), "bind geometry buffer");
+    const VkDeviceSize bytes = count * (layer == Ellipsoids ? sizeof(Ellipsoid) : sizeof(Point));
+    const auto create = [&](VkBufferUsageFlags usage, VkMemoryPropertyFlags flags, VkBuffer& vertices,
+                            VkDeviceMemory& memory) {
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer.size = bytes;
+        buffer.usage = usage;
+        vk_check(vkCreateBuffer(vk_->device, &buffer, nullptr, &vertices), "vkCreateBuffer");
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(vk_->device, vertices, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = vk_->memory_type(req.memoryTypeBits, flags);
+        vk_check(vkAllocateMemory(vk_->device, &ai, nullptr, &memory), "vkAllocateMemory");
+        vk_check(vkBindBufferMemory(vk_->device, vertices, memory, 0), "vkBindBufferMemory");
+    };
+    Batch staging;
+    create(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+           staging.vertices, staging.memory);
+    create(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+           batch.vertices, batch.memory);
     void* mapped = nullptr;
-    vk_check(vkMapMemory(vk_->device, batch.memory, 0, buffer.size, 0, &mapped), "map geometry");
+    vk_check(vkMapMemory(vk_->device, staging.memory, 0, bytes, 0, &mapped), "vkMapMemory");
     if (layer == Cloud) {
-        static_assert(sizeof(Point) == sizeof(Vertex));
-        std::memcpy(mapped, points_->data(), buffer.size);
+        std::memcpy(mapped, points_->data(), bytes);
     } else if (layer == Cameras) {
         for (size_t i = 0; i < model_->train_cameras.size(); ++i)
-            frustum(static_cast<Vertex*>(mapped) + 16 * i, model_->train_cameras[i]);
+            frustum(static_cast<Point*>(mapped) + 16 * i, model_->train_cameras[i]);
     } else {
         for (size_t i = 0; i < count; ++i)
             static_cast<Ellipsoid*>(mapped)[i] = ellipsoid(*ply_, i);
     }
-    vkUnmapMemory(vk_->device, batch.memory);
+    vk_->run_once([&](VkCommandBuffer cb) {
+        const VkBufferCopy copy{0, 0, bytes};
+        vkCmdCopyBuffer(cb, staging.vertices, batch.vertices, 1, &copy);
+        const VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                      VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &written, 0,
+                             nullptr, 0, nullptr);
+    });
+    vkDestroyBuffer(vk_->device, staging.vertices, nullptr);
+    vkFreeMemory(vk_->device, staging.memory, nullptr);
 }
 
 void Graphics::record(VkCommandBuffer cb, const GraphicsFrame& frame, const GraphicsTarget& target,
@@ -304,7 +295,7 @@ void Graphics::record(VkCommandBuffer cb, const GraphicsFrame& frame, const Grap
         VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         ci.pushConstantRangeCount = 1;
         ci.pPushConstantRanges = &range;
-        vk_check(vkCreatePipelineLayout(vk_->device, &ci, nullptr, &layout_), "geometry pipeline layout");
+        vk_check(vkCreatePipelineLayout(vk_->device, &ci, nullptr, &layout_), "vkCreatePipelineLayout");
     }
     VkClearValue clears[2]{};
     clears[1].depthStencil.depth = 1.f;
@@ -327,8 +318,8 @@ void Graphics::record(VkCommandBuffer cb, const GraphicsFrame& frame, const Grap
     vkCmdSetViewport(cb, 0, 1, &viewport);
     vkCmdSetScissor(cb, 0, 1, &begin.renderArea);
     const float* p = frame.camera.projection;
-    Uniforms u{{}, {p[0], p[5], p[10], p[14]}, {2.f / size.width, 2.f / size.height},
-               frame.point_size, frame.ellipsoid_scale, float(0.03 * model_->cameras_extent)};
+    Uniforms u{{}, {p[0], p[1], p[2], p[3]}, {2.f / size.width, 2.f / size.height},
+               frame.ellipsoid_scale, float(0.03 * model_->cameras_extent)};
     std::copy_n(frame.camera.view, 16, u.view);
     vkCmdPushConstants(cb, layout_, stages, 0, sizeof(u), &u);
     auto draw = [&](Layer layer) {

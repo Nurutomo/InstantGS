@@ -1,21 +1,20 @@
 #pragma once
-#include <cuda_runtime_api.h>
 #include <memory>
-
 #include "camera.h"
+#include "handover.h"
 #include "model.h"
 
 namespace igs {
 class Renderer {
 public:
-    struct State;
     Renderer(const ModelFolder& model, const PlyGaussians& gaussians, int device);
     ~Renderer();
-    void render(void* rgba, size_t pitch, int width, int height, cudaStream_t stream,
-                const IgsCamera& camera, float scale);
+    void render(const SharedImage& target, int width, int height, RenderQueue& queue, const IgsCamera& camera,
+                float scale);
     bool resolve();
 
 private:
-    std::unique_ptr<State> state;
+    struct State;
+    std::unique_ptr<State> state_;
 };
 }  // namespace igs

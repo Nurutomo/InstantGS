@@ -1,60 +1,30 @@
 #pragma once
-#include <optional>
+#include <algorithm>
+#include <cmath>
 #include <ATen/core/Tensor.h>
-#include "training/densification/densification_kernels.h"
 #include "training/storage/storage.h"
 
 namespace instantgs {
 
-struct StructureSelection {
-  double split_ratio_grad_threshold, split_ratio_threshold, prune_ratio_threshold, structure_grad_threshold,
-    structure_grad_abs_threshold, dense_extent_threshold, importance_score_threshold;
-};
-
-struct FreqSettings {
-  double freq_opacity_threshold, freq_grad_threshold, eta_high_threshold, eta_low_threshold, probe_radius;
-};
-
-struct StructureDensity {
-  StructureSelection selection;
-  double probe_split_ratio_threshold, probe_loss_ratio_threshold, structure_child_opacity_scale,
-    structure_child_scale_power;
-};
-
-struct LongAxisDensity {
-  double densify_split_threshold;
-  double densify_child_shrink, densify_child_opacity_scale, densify_child_offset, densify_prune_min_opacity;
-};
-
-enum class DensityKind { None, Structure, StructureWithOptimizerPrune, LongAxis, LongAxisWithOpacityGate };
-enum class OpacityDecayPlacement { None, DuringLongAxisRebind, AfterStructureCap, Standalone };
-enum class EmaOrder { None, AfterAdamWithoutDensity, AfterDensity };
-
-inline bool usesOptimizerPrune(DensityKind kind)
+inline int mostOptimizerPruned(int gaussian_count, double prune_fraction)
 {
-  return kind == DensityKind::StructureWithOptimizerPrune;
+  return std::max(std::min(static_cast<int>(gaussian_count * prune_fraction), gaussian_count - 1), 0);
 }
 
-inline bool isStructure(DensityKind kind)
-{
-  return kind == DensityKind::Structure || usesOptimizerPrune(kind);
-}
-
+// A step has structure_densify or long_axis_split, never both. structure_densify goes by eta: the projected length of a
+// Gaussian axis times the dominant image frequency there.
 struct DensityStep {
-  DensityKind kind;
-  OpacityDecayPlacement opacity_decay_placement;
-  bool opacity_prune, scheduled, moves_gaussians, invalidates_tile_order, downscaled_target;
-  bool reuse_morton_order_if_unchanged;
-  EmaOrder ema_order;
-  double optimizer_prune_fraction;
+  bool structure_densify, long_axis_split, opacity_decay, opacity_prune;
 };
 
 struct DensitySettings {
-  StructureDensity structure;
-  LongAxisDensity long_axis;
-  double opacity_reset_decay;
-  int64_t structure_stats_until_iter, densification_stats_until_iter;
-  double prune_min_opacity, prune_max_scale;
+  StructureSelection selection;
+  double optimizer_prune_fraction;
+  LongAxisSplit long_axis;
+  float densify_prune_min_opacity;
+  float opacity_reset_decay;
+  float prune_min_opacity;
+  float prune_max_scale;
 };
 
 struct CompiledDensityEvent {
@@ -62,22 +32,69 @@ struct CompiledDensityEvent {
   DensityStep plan;
   RetainedStatistics retained_statistics;
   int64_t sh_rest_coefficients;
-  bool release_optimizer_prune_workspace;
 };
 
-struct DensityPlan {
-  std::vector<DensityStep> steps;
-  int64_t last_optimizer_prune = -1;
-  int64_t downscaled_release_iteration = 0;
-  int64_t window_steps = 0;
-
-  std::optional<CompiledDensityEvent> event(int64_t iteration, int sh_degree, const DensitySettings& settings) const;
-};
-
-void densifyAndPruneGaussians(TrainingStorage& storage, bool probes, const DensitySettings& settings,
-    const CompiledDensityEvent& event);
+template <class EventBlock>
+void setEventValues(EventBlock& block, const TrainingStorage& storage, const CompiledDensityEvent& event,
+    bool structure, bool long_axis, const DensitySettings& settings)
+{
+  const auto& retain = event.retained_statistics;
+  block.structure = structure;
+  block.long_axis = long_axis;
+  block.probes = storage.probes && (retain.structure || structure);
+  block.opacity_gate = event.plan.opacity_prune;
+  block.structure_stats = retain.structure;
+  block.density_stats = retain.densification;
+  block.P = storage.gaussian_count;
+  block.capacity = storage.capacity;
+  block.probe_used = storage.probe_slots_used;
+  block.iteration = event.iteration;
+  block.moments_zeroed_step = storage.moments_zeroed_step;
+  block.sh_coefficients = event.sh_rest_coefficients;
+  block.max_remove = mostOptimizerPruned(block.P, settings.optimizer_prune_fraction);
+  block.selection = settings.selection;
+  block.split = settings.long_axis;
+  block.prune_min_opacity = settings.prune_min_opacity;
+  block.log2_beta2 = std::log2(storage.adam.back().beta2);
+  block.survivor_min_opacity = long_axis ? settings.densify_prune_min_opacity : settings.prune_min_opacity;
+  block.max_scale = settings.prune_max_scale;
 }
 
-void loadDensityEventKernels(const DensityEventKinds& events, const LoadScratch& scratch);
-void GatherInitialGaussiansCUDA(int64_t live, instantgs::TrainingStorage& storage,
-    const STORAGE::GatherRequest& gather);
+void GatherInitialGaussiansCUDA(TrainingStorage& storage, int64_t sh_rest_coefficients);
+// While the event does not fit nothing has moved: it runs again with more room.
+void selectAndGather(TrainingStorage& storage, const CompiledDensityEvent& event, bool structure, bool long_axis,
+    const DensitySettings& settings);
+void releaseStructureStatistics(TrainingStorage& storage);
+void decayOpacity(TrainingStorage& storage, const CompiledDensityEvent& event, const DensitySettings& settings);
+
+inline void structureDensify(TrainingStorage& storage, const CompiledDensityEvent& event,
+    const DensitySettings& settings)
+{
+  using namespace STORAGE;
+  selectAndGather(storage, event, true, false, settings);
+  std::vector<StorageTensor> cleared = kMomentTensors;
+  cleared.push_back(kDensityStats);
+  if (event.retained_statistics.structure)
+    cleared.insert(cleared.end(), {kFreqStats, kProbeCount});
+  ZeroTensorsCUDA(storage, cleared);
+  storage.probe_slots_used = storage.gaussian_count;
+  storage.moments_zeroed_step = event.iteration;
+  if (!event.retained_statistics.structure)
+    releaseStructureStatistics(storage);
+}
+
+inline void densifyAndPruneGaussians(TrainingStorage& storage, const DensitySettings& settings,
+    const CompiledDensityEvent& event)
+{
+  const auto& plan = event.plan;
+  if (plan.structure_densify)
+    structureDensify(storage, event, settings);
+  else if (plan.long_axis_split)
+    selectAndGather(storage, event, false, true, settings);
+  if (plan.opacity_decay)
+    decayOpacity(storage, event, settings);
+  if (plan.opacity_prune)
+    selectAndGather(storage, event, false, false, settings);
+}
+
+}

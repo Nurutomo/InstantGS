@@ -14,11 +14,10 @@ struct GraphicsFrame {
     IgsCamera camera{};
     GraphicsMode mode = GraphicsMode::Splats;
     bool show_cameras = false;
-    float point_size = 2.f;
     float ellipsoid_scale = 1.f;
 };
 
-// The presenter owns the image views. Recreate only size-dependent resources on resize.
+// The presenter owns the image views.
 struct GraphicsTarget {
     VkRenderPass pass = VK_NULL_HANDLE;
     VkImage depth = VK_NULL_HANDLE;
@@ -28,6 +27,10 @@ struct GraphicsTarget {
 
     void create(VkCore& vk, VkFormat format, VkExtent2D size, const std::vector<VkImageView>& views);
     void destroy(VkDevice device);
+
+private:
+    void create_depth(VkCore& vk, VkExtent2D size);
+    void create_pass(VkDevice device, VkFormat format);
 };
 
 class Graphics {

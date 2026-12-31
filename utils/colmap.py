@@ -30,10 +30,11 @@ def sparse_directory(path):
     return os.path.join(path, "sparse")
 
 
-def check_flat_image_name(name, path):
-    if "/" in name or "\\" in name:
-        raise ValueError(f"{path}: image name must be a file name without folders, got {name!r}")
-    return name
+def train_test_split(image_names, *, eval):
+    rows = sorted(range(len(image_names)), key=lambda i: os.path.splitext(image_names[i])[0])
+    if eval:
+        return [row for i, row in enumerate(rows) if i % 8], rows[::8]
+    return rows, []
 
 
 def unsupported_camera_model(path, model):
@@ -52,6 +53,13 @@ POINT3D_HEAD = np.dtype([("id", "<u8"), ("xyz", "<f8", 3), ("rgb", "u1", 3), ("e
 COLMAP_CAMERA = struct.Struct("<iiQQ")
 
 
+def read_complete(read_binary, path):
+    try:
+        return read_binary(path)
+    except struct.error:
+        raise ValueError(f"{path}: file is truncated") from None
+
+
 def read_extrinsics_binary(path_to_model_file):
     images = {}
     pose = struct.Struct("<idddddddi")
@@ -64,8 +72,10 @@ def read_extrinsics_binary(path_to_model_file):
                 name += char
             (num_points2d,) = UINT64.unpack(f.read(UINT64.size))
             f.seek(struct.calcsize("<ddq") * num_points2d, 1)
-            images[image_id] = ImageRecord((qw, qx, qy, qz), (tx, ty, tz), camera_id,
-                                           check_flat_image_name(name.decode("utf-8"), path_to_model_file))
+            name = name.decode("utf-8")
+            if "/" in name or "\\" in name:
+                raise ValueError(f"{path_to_model_file}: image name must be a file name without folders, got {name!r}")
+            images[image_id] = ImageRecord((qw, qx, qy, qz), (tx, ty, tz), camera_id, name)
     return images
 
 

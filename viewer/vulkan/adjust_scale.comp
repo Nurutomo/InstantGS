@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+// PLY stores logarithmic radii. Always start from the original values so dragging is reversible.
+
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source { float values[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Result { float values[]; };
+layout(push_constant) uniform Push {
+    Source source;
+    Result result;
+    uint count;
+    float delta;
+};
+
+void main() {
+    const uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
+    if (i < count) result.values[i] = source.values[i] + delta;
+}
