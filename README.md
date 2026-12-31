@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="License: Apache 2.0"></a>
 </p>
 
-<p align="center"><strong>InstantGS trains a scene in under 1 second.</strong></p>
+<p align="center"><strong>InstantGS trains a scene in 0.5 seconds.</strong></p>
 
 <p align="center">
   <img src="assets/teaser.avif" width="100%" alt="Twelve scenes training in real time on one RTX 5090, with the training-time bar">
