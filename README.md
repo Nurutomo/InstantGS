@@ -30,15 +30,15 @@ algorithm and its GPU execution.
 
 ## Installation
 
-InstantGS runs on Linux and Windows with either backend, selected automatically during installation:
+### Requirements
 
-- **CUDA:** NVIDIA GPU, Ampere (RTX 30 series) or newer, driver 575 or newer
-- **Vulkan:** any other GPU with a Vulkan 1.3 driver
+- Linux or Windows
+- Conda
+- NVIDIA RTX 30 series+ GPU with driver 575+ (CUDA), or any GPU with Vulkan 1.3+
+- Windows only: [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_BuildTools.exe) with
+  "Desktop development with C++"
 
-On Windows, first install the [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_BuildTools.exe) with
-"Desktop development with C++".
-
-The conda environment includes all other dependencies, so no system CUDA toolkit or Vulkan SDK is needed.
+### Setup
 
 ```bash
 git clone https://github.com/jonggul2/InstantGS.git
@@ -47,17 +47,14 @@ conda env create --file environment.yml
 conda activate instantgs
 ```
 
-To use Vulkan instead of CUDA on an NVIDIA GPU (18% slower training), replace the `conda env create` line with:
-
-Linux:
+The backend is selected automatically. To use Vulkan on an NVIDIA GPU (18% slower training), replace the
+`conda env create` line with:
 
 ```bash
+# Linux
 CONDA_OVERRIDE_CUDA=" " conda env create --file environment.yml
-```
 
-Windows:
-
-```bat
+# Windows
 cmd /c "set CONDA_OVERRIDE_CUDA= && conda env create --file environment.yml"
 ```
 
