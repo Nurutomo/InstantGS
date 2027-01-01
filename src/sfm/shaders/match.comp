@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Input { uint data[]; };
+layout(binding=1,std430) writeonly buffer Output { uint nearest[]; };
+layout(push_constant) uniform Params { uint a, b, unused; } p;
+
+ivec4 bytes(uint word) { return ivec4((uvec4(word)>>uvec4(0,8,16,24))&255u); }
+
+// One direction per workgroup. Tail lanes still participate in tile loads.
+shared uint tile[64*32];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint split = (p.a+63u)/64u;
+    bool forward = gl_WorkGroupID.x < split;
+    uint query = (forward ? gl_WorkGroupID.x : gl_WorkGroupID.x-split)*64u+lane;
+    uint i = forward ? query : p.a+query;
+    uint start = forward ? p.a : 0u;
+    uint count = forward ? p.b : p.a;
+    bool valid = query < (forward ? p.a : p.b);
+    uint best = 10000000, second = best, index = 0;
+    for (uint base=0; base<count; base+=64u) {
+        uint n = min(64u, count-base);
+        for (uint k=lane; k<n*32u; k+=64u) tile[k] = data[32u*(start+base)+k];
+        barrier();
+        if (valid) for (uint j=0; j<n; ++j) {
+            ivec4 sum = ivec4(0);
+            for (uint k=0; k<32; ++k) {
+                ivec4 diff = bytes(data[32*i+k])-bytes(tile[32*j+k]);
+                sum += diff*diff;
+            }
+            uint distance2 = uint(sum.x+sum.y+sum.z+sum.w);
+            if (distance2 < best) {
+                second = best;
+                best = distance2;
+                index = base+j;
+            } else second = min(second,distance2);
+        }
+        barrier();
+    }
+    // Squared Lowe ratio < 0.8^2. Equal distances (including zero) fail.
+    if (valid) nearest[i] = best*25 < second*16 ? index : 0xffffffffu;
+}

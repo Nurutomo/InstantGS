@@ -40,6 +40,7 @@ Both trainers use `N−1` updates for a fresh `--iterations N` run. `--eval` hol
 - GCC, Clang, or MSVC with C++17 support
 - PNG and JPEG development libraries
 - Node.js 18+ for the web viewer's local server/parser tests
+- Eigen 3.3+ headers for the Vulkan build (`libeigen3-dev` on Ubuntu, `eigen3` in vcpkg, `eigen` in Homebrew)
 - Vulkan headers/loader, a working Vulkan compute device, and `glslangValidator` (or `glslang`) for native training
 - A WebGL2-capable browser for the viewer
 
@@ -79,6 +80,23 @@ The earlier synthetic smoke from [build 52126554159](https://github.com/Nurutomo
 | 100 | 597 ms | 13.918 | 0.8318 |
 
 Each row uses three fresh processes after one warm-up. Time includes startup, training, checkpoint writes and evaluation. The synthetic fixture has four initial Gaussians and three solid-color 32×32 views (two training, one held out). These results do not measure physical GPU throughput or real-scene quality.
+
+## Create a sparse model from photos (experimental)
+
+Put overlapping JPEG or PNG photos in `scene/images/`. Use a single fixed lens, the same image dimensions throughout, little lens distortion and a static subject. Move the camera between shots: rotating in place does not provide depth. No external COLMAP, Python, or CUDA installation is needed.
+
+```powershell
+# Generate only, then inspect the registration and reprojection report.
+.\build\instantgs.exe sparse .\scene --backend vulkan
+# Or generate if missing and train in one command.
+.\build\instantgs.exe train .\scene --auto-sparse --backend vulkan --model-path .\output --iterations 1000
+```
+
+Both commands accept `--images DIR` and `--focal-px N`. Use the focal length in **pixels at the supplied image resolution**, not millimeters. Providing it fixes the calibration. Otherwise the solver starts at 1.2 times the longer image dimension and refines a shared focal length. The principal point is centered; undistort wide-angle photos first. Guessed calibration can be unreliable, especially for straight-line motion.
+
+Vulkan computes multiscale keypoints, oriented gradient descriptors and mutual ratio-tested matches. CPU code verifies pairs, estimates poses, triangulates tracks and performs bundle adjustment. `--backend vulkan` requires a hardware GPU; `--backend cpu` explicitly requests software Vulkan. Up to 30 images are matched exhaustively; for longer sequences use zero-padded filenames in capture order (eight neighboring images ahead). Unregistered photos are excluded. Check registration coverage as well as reprojection error: low error on a small subset does not imply a complete reconstruction.
+
+The result is a COLMAP `SIMPLE_PINHOLE` model in `sparse/0/` with `cameras.bin`, `images.bin` and `points3D.bin`, not a COLMAP database. Existing readable models in `sparse/0/` or `sparse/` are reused, not recalibrated. Use a fresh dataset folder to regenerate. An incomplete model stops generation. `--auto-sparse` is opt-in for fresh training, not resume or metrics-only runs.
 
 ## Training
 

@@ -83,7 +83,12 @@ if(INSTANTGS_REQUIRE_VULKAN AND (NOT INSTANTGS_BUILD_VULKAN OR NOT Vulkan_FOUND 
 endif()
 if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
   set(INSTANTGS_HAVE_VULKAN ON)
+  find_package(Eigen3 3.3 REQUIRED NO_MODULE)
   add_library(instantgs_vulkan
+      src/sfm/colmap_writer.cpp
+      src/sfm/features.cpp
+      src/sfm/reconstruction.cpp
+      src/sfm/refine.cpp
       src/train/vulkan_context.cpp
       src/train/vulkan_forward.cpp
       src/train/tile_walk_reference.cpp
@@ -95,7 +100,8 @@ if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
       src/train/lpips.cpp
       src/train/evaluate.cpp
   )
-  target_include_directories(instantgs_vulkan PUBLIC src/train src/render)
+  target_include_directories(instantgs_vulkan PUBLIC src/train src/render src/sfm)
+  target_link_libraries(instantgs_vulkan PRIVATE Eigen3::Eigen)
   find_package(Threads REQUIRED)
   target_link_libraries(instantgs_vulkan PUBLIC Vulkan::Vulkan instantgs_render instantgs_train Threads::Threads)
   target_include_directories(instantgs_vulkan PRIVATE "${CMAKE_BINARY_DIR}/shaders")
@@ -107,6 +113,11 @@ if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
 endif()
 
 set(INSTANTGS_SHADER_SOURCES
+    src/sfm/shaders/scale_space.comp
+    src/sfm/shaders/extrema.comp
+    src/sfm/shaders/orientation.comp
+    src/sfm/shaders/descriptor.comp
+    src/sfm/shaders/match.comp
     src/train/shaders/adam.comp
     src/train/shaders/adam_subgroup.comp
     src/train/shaders/loss.comp
@@ -202,6 +213,18 @@ if(BUILD_TESTING)
   set_tests_properties(full_eval_metrics_only_options PROPERTIES PASS_REGULAR_EXPRESSION "Unknown benchmark scene")
 
   if(TARGET instantgs_vulkan)
+    foreach(name IN ITEMS geometry refine features photos)
+      add_executable(test_sfm_${name} tests/sfm/${name}.cpp)
+      target_link_libraries(test_sfm_${name} PRIVATE instantgs_vulkan Eigen3::Eigen)
+      if(NOT name STREQUAL "photos")
+        add_test(NAME sfm_${name} COMMAND test_sfm_${name})
+      endif()
+    endforeach()
+    set_tests_properties(sfm_features PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME sfm_cli COMMAND ${CMAKE_COMMAND}
+      "-Dcli=$<TARGET_FILE:instantgs>" "-Dphotos=$<TARGET_FILE:test_sfm_photos>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sfm/cli.cmake")
+    set_tests_properties(sfm_cli PROPERTIES SKIP_REGULAR_EXPRESSION "No Vulkan device for SfM")
     foreach(name IN ITEMS vulkan_adam vulkan_loss structure_stats)
       add_executable(test_${name} tests/train/test_${name}.cpp)
       target_link_libraries(test_${name} PRIVATE instantgs_vulkan)

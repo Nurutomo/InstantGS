@@ -16,7 +16,8 @@ namespace {
 void usage(FILE *out) {
     std::fprintf(out,
                  "Usage: instantgs render INPUT.ply OUTPUT.png [--backend cpu] [--width N] [--height N] [--fov DEGREES]\n"
-                 "       instantgs train DATASET_ROOT [--backend cpu|vulkan] [--images DIR] [--iterations N] [--eval] [--lpips-weights FILE]\n"
+                 "       instantgs sparse DATASET_ROOT [--backend cpu|vulkan] [--images DIR] [--focal-px N]\n"
+                 "       instantgs train DATASET_ROOT [--auto-sparse] [--focal-px N] [--backend cpu|vulkan] [--images DIR] [--iterations N] [--eval] [--lpips-weights FILE]\n"
                  "              [--init-ply FILE] [--model-path DIR] [--resume ITERATION] [--metrics-only | --export-images] [--white-background]\n"
                  "       instantgs full-eval --help\n"
 #ifdef INSTANTGS_HAVE_VULKAN
@@ -37,21 +38,35 @@ int train_command(int argc, char **argv) {
     if (argc < 3) { usage(stderr); return 2; }
     instantgs::SceneRun run;
     run.root = argv[2];
+    run.sparse_only = !std::strcmp(argv[1], "sparse");
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
+        if (run.sparse_only && option != "--images" && option != "--backend" && option != "--focal-px") {
+            std::fprintf(stderr, "instantgs sparse: unknown option: %s\n", option.c_str());
+            return 2;
+        }
+        if (option == "--auto-sparse") { run.auto_sparse = true; continue; }
         if (option == "--metrics-only" || option == "--metrics_only") { run.metrics_only = run.eval = true; continue; }
         if (option == "--export-images") { run.export_images = run.eval = true; continue; }
         if (option == "--eval") { run.eval = true; continue; }
         if (option == "--white-background") { run.white_background = true; continue; }
         if (i + 1 >= argc) {
-            std::fprintf(stderr, "instantgs train: missing value for %s\n", argv[i]);
+            std::fprintf(stderr, "instantgs %s: missing value for %s\n", argv[1], argv[i]);
             return 2;
         }
         const char *value = argv[++i];
         if (option == "--backend") {
             if (!instantgs::parse_backend(value, run.backend)) return 2;
         } else if (option == "--images") run.images = value;
-        else if (option == "--lpips-weights") {
+        else if (option == "--focal-px") {
+            char *end = nullptr;
+            errno = 0;
+            run.focal_px = std::strtod(value, &end);
+            if (errno || *end || !std::isfinite(run.focal_px) || run.focal_px <= 0) {
+                std::fprintf(stderr, "Expected a positive focal length in pixels\n");
+                return 2;
+            }
+        } else if (option == "--lpips-weights") {
             std::error_code ec;
             if (!std::filesystem::is_regular_file(value, ec) || ec) {
                 std::fprintf(stderr, "instantgs train: LPIPS weights must be a local regular file: %s\n", value);
@@ -153,6 +168,14 @@ int train_command(int argc, char **argv) {
         std::fprintf(stderr, "instantgs train: --init-ply and --resume cannot be combined\n");
         return 2;
     }
+    if (run.auto_sparse && (run.resume_iteration || run.metrics_only)) {
+        std::fprintf(stderr, "--auto-sparse is for fresh training only\n");
+        return 2;
+    }
+    if (run.focal_px && !run.sparse_only && !run.auto_sparse) {
+        std::fprintf(stderr, "--focal-px requires sparse or --auto-sparse\n");
+        return 2;
+    }
     return instantgs::run_scene(run);
 }
 
@@ -173,7 +196,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && !std::strcmp(argv[1], "full-eval")) return instantgs::full_eval(argc, argv);
-    if (argc >= 2 && std::strcmp(argv[1], "train") == 0) return train_command(argc, argv);
+    if (argc >= 2 && (!std::strcmp(argv[1], "train") || !std::strcmp(argv[1], "sparse"))) return train_command(argc, argv);
     if (argc < 4 || std::strcmp(argv[1], "render")) {
         usage(stderr);
         return 2;

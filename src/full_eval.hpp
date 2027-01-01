@@ -15,6 +15,8 @@ struct SceneRun {
     float compact=1;
     bool eval=false, white_background=false, skip_training=false;
     bool metrics_only=false, export_images=false, skip_metrics=false;
+    bool sparse_only=false, auto_sparse=false;
+    double focal_px=0;
 };
 int run_scene(const SceneRun &run);
 int full_eval(int argc, char **argv);

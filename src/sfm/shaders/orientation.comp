@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Input { uint data[]; };
+layout(binding=1,std430) writeonly buffer Output { uint angle[]; };
+layout(push_constant) uniform Params { int width, height, count; } p;
+
+float pixel(int i) { return uintBitsToFloat(data[i]); }
+
+void main() {
+    int k = int(gl_GlobalInvocationID.x);
+    if (k >= p.count) return;
+    int w = p.width, n = w*p.height;
+    int center = int(data[6*n+k]), x = center%w, y = (center%n)/w;
+    float sigma = 1.5 * 0.65 * exp2(0.5 * (center/n));
+    int r = int(ceil(3.0*sigma));
+    float hist[36];
+    for (int i=0; i<36; ++i) hist[i] = 0.0;
+    for (int v=-r; v<=r; ++v) for (int u=-r; u<=r; ++u) {
+        if (x+u<1 || x+u>=w-1 || y+v<1 || y+v>=p.height-1) continue;
+        int i = center+v*w+u;
+        vec2 d = vec2(pixel(i+1)-pixel(i-1), pixel(i+w)-pixel(i-w));
+        if (dot(d,d) == 0.0) continue;
+        int bin = int(round(atan(d.y,d.x)*5.729578)+36.0)%36;
+        hist[bin] += length(d)*exp(-0.5*float(u*u+v*v)/(sigma*sigma));
+    }
+    float best = -1.0;
+    uint peak = 0;
+    for (int i=0; i<36; ++i) {
+        float value = hist[(i+35)%36]+2.0*hist[i]+hist[(i+1)%36];
+        if (value > best) { best = value; peak = uint(i); }
+    }
+    angle[k] = peak;
+}

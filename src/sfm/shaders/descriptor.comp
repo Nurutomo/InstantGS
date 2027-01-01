@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x=16) in;
+layout(binding=0,std430) readonly buffer Input { uint data[]; };
+layout(binding=1,std430) writeonly buffer Output { uint descriptor[]; };
+layout(push_constant) uniform Params { int width, height, count; } p;
+shared float norms[16];
+
+float pixel(int i) { return uintBitsToFloat(data[i]); }
+
+// Each lane gathers a 4x4 cell in the rotated, scale-normalized patch.
+void main() {
+    int k = int(gl_WorkGroupID.x), cell = int(gl_LocalInvocationID.x);
+    int w = p.width, n = w*p.height;
+    int center = int(data[6*n+k]), base = (center/n)*n;
+    float theta = float(data[6*n+p.count+k])*0.1745329252;
+    float c = cos(theta), s = sin(theta);
+    mat2 rotation = mat2(c,s,-s,c);
+    float scale = 0.65 * exp2(0.5 * (center/n));
+    float hist[8];
+    for (int i=0; i<8; ++i) hist[i] = 0.0;
+    for (int v=0; v<4; ++v) for (int u=0; u<4; ++u) {
+        vec2 pos = vec2((cell%4)*4+u,(cell/4)*4+v)-7.5;
+        ivec2 xy = ivec2(center%w,(center%n)/w)+ivec2(round(scale*(rotation*pos)));
+        if (xy.x<1 || xy.x>=w-1 || xy.y<1 || xy.y>=p.height-1) continue;
+        int i = base+xy.y*w+xy.x;
+        vec2 d = vec2(pixel(i+1)-pixel(i-1), pixel(i+w)-pixel(i-w))*rotation;
+        if (dot(d,d) == 0.0) continue;
+        float bin = atan(d.y,d.x)*1.273239545+8.0;
+        float weight = length(d)*exp(-dot(pos,pos)/200.0);
+        hist[int(bin)%8] += weight*(1.0-fract(bin));
+        hist[(int(bin)+1)%8] += weight*fract(bin);
+    }
+    // L2 normalization, contrast clipping and renormalization over all 128 bins.
+    for (int pass=0; pass<2; ++pass) {
+        float sum = 0.0;
+        for (int i=0; i<8; ++i) sum += hist[i]*hist[i];
+        norms[cell] = sum;
+        barrier();
+        float norm = 0.0;
+        for (int i=0; i<16; ++i) norm += norms[i];
+        barrier();
+        float factor = inversesqrt(max(norm,1e-20));
+        for (int i=0; i<8; ++i) hist[i] = min(hist[i]*factor, pass==0 ? 0.2 : 1.0);
+    }
+    for (int j=0; j<2; ++j) {
+        uint word = 0;
+        for (int i=0; i<4; ++i) word |= uint(min(255.0,round(hist[4*j+i]*512.0)))<<(8*i);
+        descriptor[32*k+cell*2+j] = word;
+    }
+}

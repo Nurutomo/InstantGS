@@ -54,11 +54,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libpng-dev libjpeg-dev glslang-tools libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y cmake ninja-build libpng-dev libjpeg-dev libeigen3-dev glslang-tools libvulkan-dev mesa-vulkan-drivers
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake ninja libpng jpeg-turbo glslang vulkan-headers vulkan-loader molten-vk
+        run: brew install cmake ninja eigen libpng jpeg-turbo glslang vulkan-headers vulkan-loader molten-vk
 
       - name: Install Windows dependencies and configure
         if: runner.os == 'Windows'
@@ -67,7 +67,7 @@ jobs:
           # Both runners are native, so the shader compiler runs on the target architecture.
           $triplet = '${{ matrix.msvc }}'.ToLowerInvariant() + '-windows-static'
           $root = $env:VCPKG_INSTALLATION_ROOT
-          vcpkg install --triplet $triplet libpng libjpeg-turbo vulkan-headers vulkan-loader 'glslang[tools]'
+          vcpkg install --triplet $triplet eigen3 libpng libjpeg-turbo vulkan-headers vulkan-loader 'glslang[tools]'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $prefix = "$root/installed/$triplet"
           "$prefix/bin" >> $env:GITHUB_PATH

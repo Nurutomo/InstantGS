@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Gaussian { float g[]; };
+layout(binding=1,std430) writeonly buffer Output { float score[]; };
+layout(push_constant) uniform Params { int width, height, unused; } p;
+
+float dog(int i) { return g[i + p.width*p.height] - g[i]; }
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x), level = int(gl_GlobalInvocationID.y);
+    int w = p.width, n = w*p.height;
+    if (i >= n) return;
+    int outIndex = level*n+i, center = outIndex+n;
+    score[outIndex] = 0.0;
+    int x = i%w, y = i/w;
+    if (x < 5 || y < 5 || x >= w-5 || y >= p.height-5) return;
+    float v = dog(center);
+    if (abs(v) < 2.0) return;
+    for (int s=-1; s<=1; ++s) for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+        int offset = s*n+dy*w+dx;
+        if (offset != 0 && sign(v)*dog(center+offset) >= abs(v)) return;
+    }
+    // Reject elongated edge responses (principal curvature ratio >= 10).
+    float xx = dog(center+1)+dog(center-1)-2*v;
+    float yy = dog(center+w)+dog(center-w)-2*v;
+    float xy = 0.25*(dog(center+w+1)-dog(center+w-1)-dog(center-w+1)+dog(center-w-1));
+    if ((xx+yy)*(xx+yy) < 12.1*(xx*yy-xy*xy)) score[outIndex] = abs(v);
+}

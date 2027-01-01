@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { float src[]; };
+layout(binding=1,std430) writeonly buffer Output { float dst[]; };
+layout(push_constant) uniform Params { int width, height, vertical; } p;
+
+// Six Gaussian planes, sqrt(2) apart. First pass broadcasts the grayscale plane.
+void main() {
+    int i = int(gl_GlobalInvocationID.x), level = int(gl_GlobalInvocationID.y);
+    int n = p.width * p.height;
+    if (i >= n) return;
+    float sigma = 0.65 * exp2(0.5 * level);
+    int radius = int(ceil(3.0 * sigma));
+    bool vertical = p.vertical != 0;
+    int stride = vertical ? p.width : 1;
+    int coord = vertical ? i / p.width : i % p.width;
+    int size = vertical ? p.height : p.width;
+    int base = vertical ? level*n+i : i;
+    float sum = 0.0, weights = 0.0;
+    for (int j = -radius; j <= radius; ++j) {
+        float weight = exp(-0.5 * float(j*j) / (sigma*sigma));
+        sum += weight * src[base + stride * clamp(j, -coord, size-1-coord)];
+        weights += weight;
+    }
+    dst[level*n+i] = sum / weights;
+}

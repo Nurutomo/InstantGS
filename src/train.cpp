@@ -2,6 +2,7 @@
 #include "train/trainer.hpp"
 #ifdef INSTANTGS_HAVE_VULKAN
 #include "train/evaluate.hpp"
+#include "sfm/sfm.hpp"
 #endif
 #include <chrono>
 #include <cstdlib>
@@ -147,6 +148,15 @@ int run_scene(const SceneRun &run) {
         std::printf("Backend: %s (Vulkan compute), device: %s (%s)\n",
                     type == VK_PHYSICAL_DEVICE_TYPE_CPU ? "cpu" : "vulkan", properties.deviceName, device);
         std::fflush(stdout);
+        if (run.sparse_only || run.auto_sparse) {
+            sfm::ensure_sparse(context, run.root, run.images, run.focal_px);
+            if (run.sparse_only) return 0;
+        }
+#else
+        if (run.sparse_only || run.auto_sparse) {
+            std::fprintf(stderr, "Sparse generation requires a Vulkan build\n");
+            return 3;
+        }
 #endif
         instantgs::SceneData scene = instantgs::load_colmap_scene(
             run.root, run.images, run.eval, !run.skip_training && init_ply.empty() && resume_iteration == 0);
@@ -275,7 +285,7 @@ int run_scene(const SceneRun &run) {
         return 3;
 #endif
     } catch (const std::exception& exception) {
-        std::fprintf(stderr, "instantgs train: %s\n", exception.what());
+        std::fprintf(stderr, "instantgs %s: %s\n", run.sparse_only ? "sparse" : "train", exception.what());
         return 1;
     }
 }
