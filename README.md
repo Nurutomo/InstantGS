@@ -4,7 +4,7 @@ InstantGS is an experimental C++17/Vulkan compute implementation of a Gaussian-s
 
 ## Training backends
 
-Choose one backend explicitly with `python3 backend.py train DATASET --backend MODE --model-path OUT`. This standard-library launcher does not try a different backend after a failure. The selected device is printed at startup. The CUDA implementation was restored from `e2a14b9` under [`cuda/`](cuda/README.md); CMake and native CI do not import Python or build CUDA.
+Choose one backend explicitly with `python3 backend.py train DATASET --backend MODE --model-path OUT`. This standard-library launcher does not try a different backend after a failure. The selected device is printed at startup. The CUDA implementation under [`cuda/`](cuda/README.md) tracks upstream `ecabd19`; CMake and native CI do not import Python or build CUDA.
 
 | Mode | Required hardware/runtime | Build | Speed and limitations |
 |---|---|---|---|

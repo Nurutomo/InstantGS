@@ -50,7 +50,7 @@ class DeviceTests(unittest.TestCase):
     def test_setup_defaults_to_headless_and_checks_actual_gpu(self):
         os.environ.pop('INSTANTGS_BUILD_VIEWER', None)
         root = Path(__file__).resolve().parent
-        cpp = SimpleNamespace(BuildExtension=object, CUDAExtension=SimpleNamespace, CUDA_HOME='/cuda')
+        cpp = SimpleNamespace(BuildExtension=object, CppExtension=SimpleNamespace, CUDAExtension=SimpleNamespace, CUDA_HOME='/cuda')
         setup = Mock()
         modules = {'torch': self.torch, 'torch.utils.cpp_extension': cpp,
                    'setuptools': SimpleNamespace(setup=setup, Extension=Mock())}
@@ -61,9 +61,9 @@ class DeviceTests(unittest.TestCase):
             os.chdir(root)
             runpy.run_path(str(root / 'setup.py'))
             config = setup.call_args.kwargs
-            self.assertFalse(config['scripts'])
+            self.assertFalse(config['entry_points']['console_scripts'])
             extension, context, loader = config['ext_modules']
-            self.assertIn('instantgs/rasterizer/backward.cu', extension.sources)
+            self.assertIn('instantgs/cuda/rasterizer/backward.cu', extension.sources)
             self.assertNotIn('viewer/', repr(vars(extension)))
             self.cuda.get_device_name.return_value = 'T4'
             self.cuda.get_device_capability.return_value = (7, 5)
@@ -80,7 +80,7 @@ class DeviceTests(unittest.TestCase):
         native.gaussian_model.point_cloud_parameters.side_effect = RuntimeError('no kernel image')
         with patch.dict(sys.modules, {'_instantgs': native, 'instantgs': Mock(),
                                      'numpy': Mock(), 'PIL': Mock(),
-                                     'instantgs_cuda_context': Mock(), 'instantgs_image_loader': Mock()}):
+                                     'instantgs_context': Mock(), 'instantgs_image_loader': Mock()}):
             with self.assertRaisesRegex(RuntimeError, 'no kernel image'):
                 check_device.check_built(self.torch)
 

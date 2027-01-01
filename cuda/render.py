@@ -1,79 +1,74 @@
-# Adapted from e2a14b9: optional metrics without LPIPS downloads or frame export.
 import os
-from contextlib import nullcontext
 import sys
+from contextlib import nullcontext
 from argparse import ArgumentParser
-from concurrent.futures import wait
-from arguments import add_scene_arguments, check_option, get_combined_args, parse_scene_jobs
+from time import perf_counter
+from arguments import add_scene_arguments, check_option, check_resolution, get_combined_args, parse_scene_jobs
 from utils.result_utils import report_test_scores, update_results_json
 from utils.scene_manager import SceneManager
 from utils.system_utils import exit_process
 
 
-def render_set(views, render_state, set_dir, quiet, metrics=None):
+def render_set(model_path, name, method, views, render_state, *, quiet, metrics=None, export=True):
     from utils.image_utils import view_batches
     from utils.image_writer import ImageWriter
 
     render_times = []
-    names = []
-    with (ImageWriter(set_dir, len(views)) if set_dir else nullcontext()) as writer:
+    with (ImageWriter(os.path.join(model_path, name, method), len(views)) if export else nullcontext()) as writer:
         for start, chunk in view_batches(views, quiet=quiet):
-            names += render_batch(chunk, render_state, start, render_times, writer, metrics)
-    return names, render_times
+            render_batch(chunk, render_state, start, render_times, writer, metrics)
+    report_fps(model_path, method, name, render_times)
 
 
 def render_batch(views, render_state, offset, render_times, writer, metrics):
-    from time import perf_counter
     import torch
-    from utils.image_writer import frame_filename
+    from instantgs import device
 
     dtype = render_state.image_dtype
-    filenames, renderings = [], []
-    for index, view in enumerate(views, offset):
-        filenames.append(frame_filename(index))
-        renderings.append(torch.empty_like(view.original_image, dtype=dtype, device=view.world_view_transform.device,
-                                           memory_format=torch.contiguous_format))
-    torch.cuda.synchronize()
+    renderings = [device.empty_like(view.original_image, dtype=dtype) for view in views]
+    device.synchronize()
     for camera, rendering in zip(views, renderings):
         start_time = perf_counter()
         render_state.render(camera, out=rendering)
-        torch.cuda.synchronize()
+        device.synchronize()
         render_times.append(perf_counter() - start_time)
+    device.download(renderings)  # Vulkan's tensors lie on the host.
     if writer is not None:
-        writer.save_frames(filenames, renderings, views)
+        writer.save_frames(offset, renderings, views)
     if metrics is not None:
         metrics.add((rendering, view.original_image) for rendering, view in zip(renderings, views))
+        if metrics.device == "cuda":
+            torch.cuda.synchronize()  # Vulkan would time the next frames beside the scoring.
     if writer is not None:
         writer.wait()
-    return filenames
 
 
 def render_sets(args, scene_manager):
     import torch
     from scene import GaussianModel, Scene
-    from instantgs import prepare_render_state
+    from instantgs import device, prepare_render_state
     from utils.image_utils import ImageMetrics, load_lpips, preload_lpips
+    from utils.image_writer import frame_filename
 
     print("Rendering " + args.model_path)
-    lpips = [] if args.skip_test or args.skip_metrics or args.skip_lpips else [preload_lpips()]
+    lpips = preload_lpips() if args.eval and not (args.skip_test or args.skip_metrics or args.skip_lpips) else None
     with torch.no_grad():
         scene = Scene(args, GaussianModel(), load_iteration=args.iteration, prefetch=scene_manager.prefetch)
-        render_state = prepare_render_state(scene, args.compact_box_mult, args.fp16_image)
-        wait(lpips)
+        scene_manager.prefetch.close()
+        render_state = prepare_render_state(scene, args.compact_box_mult, fp16_image=args.fp16_image)
         method = f"ours_{scene.loaded_iter}"
         if args.render_train:
-            _, render_times = render_set(scene.get_train_cameras(), render_state,
-                                         os.path.join(scene.model_path, "train", method), args.quiet)
-            report_fps(scene.model_path, method, "train", render_times)
+            if lpips:
+                lpips.result()  # Not beside the timed frames.
+            render_set(scene.model_path, "train", method, scene.get_train_cameras(), render_state, quiet=args.quiet)
         if not args.skip_test:
-            views = sorted(scene.get_test_cameras(), key=lambda v: v.image_name)
-            if not views and args.eval:
-                raise ValueError("No held-out cameras available for evaluation")
+            views = scene.get_test_cameras()
+            device.empty_cache()
             metrics = None if args.skip_metrics or not views else ImageMetrics(None if args.skip_lpips else load_lpips())
-            frames = None if args.scores_only else os.path.join(scene.model_path, "test", method)
-            names, render_times = render_set(views, render_state, frames, args.quiet, metrics)
-            report_fps(scene.model_path, method, "test", render_times)
-            report_test_scores(scene.model_path, method, names, metrics.per_view_scores() if metrics is not None else None)
+            render_set(scene.model_path, "test", method, views, render_state, quiet=args.quiet, metrics=metrics,
+                       export=not args.scores_only)
+            report_test_scores(scene.model_path, method, [frame_filename(i) for i in range(len(views))],
+                               metrics.per_view_scores() if metrics is not None else None)
 
 
 def report_fps(model_path, method, name, render_times):
@@ -81,9 +76,7 @@ def report_fps(model_path, method, name, render_times):
     fps_skip_first = 5
     timed_render_times = render_times[fps_skip_first:]
     fps_key = name + "_fps"
-    result = {}
-    if timed_render_times:
-        result[fps_key] = len(timed_render_times) / sum(timed_render_times)
+    result = {fps_key: len(timed_render_times) / sum(timed_render_times)} if timed_render_times else {}
     update_results_json(model_path, method, result, clear_keys=(fps_key,))
     if not frame_count:
         print(f"[{name}] Rendered 0 frames. No FPS: no views selected.")
@@ -95,8 +88,7 @@ def report_fps(model_path, method, name, render_times):
 
 def check_render_arguments(jobs):
     for args in jobs:
-        check_option(args.resolution == -1 or args.resolution >= 1, "--resolution/-r", "-1 or at least 1",
-                     args.resolution)
+        check_resolution(args)
         check_option(args.iteration >= -1, "--iteration", "at least -1", args.iteration)
         check_option(args.render_train or not args.skip_test, "--skip_test", "used with --render_train",
                      "no --render_train")

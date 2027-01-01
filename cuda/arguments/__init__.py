@@ -1,4 +1,5 @@
 from argparse import ArgumentParser
+import errno
 import json
 import math
 from ctypes import c_float
@@ -13,7 +14,7 @@ MAX_BATCH_SIZE = 8
 def add_scene_arguments(parser, *, training):
     group = parser.add_argument_group("Loading Parameters")
     group.add_argument("--source_path", "-s", type=str, default="" if training else None)
-    group.add_argument("--model_path", "-m", type=str, default="" if training else None)
+    group.add_argument("--model_path", "-m", type=str, default="" if training else None, required=not training)
     group.add_argument("--images", "-i", type=str, default="images" if training else None)
     group.add_argument("--resolution", "-r", type=int, default=-1 if training else None,
                        help="1, 2, 4 or 8 divides the size, another value is the width, -1 limits it to 1600")
@@ -30,10 +31,11 @@ def add_training_arguments(parser):
     group = parser.add_argument_group("Optimization Parameters")
     # Schedule
     group.add_argument("--iterations", type=int, default=1000)
-    group.add_argument("--sh_degree_iterations", type=int, nargs="*", default=[150, 350, 550])
+    group.add_argument("--sh_degree", type=int, choices=range(4), default=3)
+    group.add_argument("--sh_degree_iterations", type=int, nargs=3, default=[150, 350, 550])
     group.add_argument("--res_downscales", type=float, nargs="*", default=[4.0, 2.0])
     group.add_argument("--res_downscale_until_iter", type=int, nargs="*", default=[400, 600])
-    group.add_argument("--batch_sizes", type=int, nargs="*", default=[4, 2])
+    group.add_argument("--batch_sizes", type=int, nargs="+", choices=range(1, MAX_BATCH_SIZE + 1), default=[4, 2])
     group.add_argument("--batch_size_until_iter", type=int, nargs="*", default=[800])
 
     # Learning rates
@@ -127,11 +129,11 @@ def parse_scene_jobs(parser, argv, *, parse, check):
 
 def get_combined_args(parser : ArgumentParser, argv):
     args = parser.parse_args(argv)
-    cfgfilepath = os.path.join(args.model_path or "", CFG_ARGS_FILENAME)
+    cfgfilepath = os.path.join(args.model_path, CFG_ARGS_FILENAME)
     with open(cfgfilepath) as cfg_file:
         saved = json.load(cfg_file)
     overrides = {name: value for name, value in vars(args).items() if value is not None}
-    vars(args).update({"resolution": -1, **saved, **overrides})
+    vars(args).update({"resolution": -1, "cameras_extent": None, **saved, **overrides})  # Older files lack both.
     return args
 
 
@@ -144,46 +146,52 @@ def check_option(valid, name, expected, value):
         raise ValueError(f"argument {name}: must be {expected}, got {value}")
 
 
+def check_resolution(args):
+    check_option(args.resolution == -1 or args.resolution >= 1, "--resolution/-r", "-1 or at least 1", args.resolution)
+
+
 def check_arguments(jobs):
-    outputs = [os.path.realpath(job.model_path) for job in jobs if job.model_path]
+    outputs = [os.path.normcase(os.path.realpath(job.model_path)) for job in jobs if job.model_path]
     check_option(len(set(outputs)) == len(outputs), "--model_path/-m", "a different folder for every --scene", outputs)
     for opt in jobs:
         if not opt.source_path or not opt.images:
             raise ValueError("the following arguments are required: --source_path/-s, --images/-i")
-        check_option(not (opt.model_path and os.path.lexists(os.path.join(opt.model_path, POINT_CLOUD_DIR))),
-                     "--model_path/-m", f"a folder without {POINT_CLOUD_DIR}", repr(opt.model_path))
-        check_option(opt.resolution == -1 or opt.resolution >= 1, "--resolution/-r", "-1 or at least 1", opt.resolution)
-        check_option(0 < opt.pcd_init_opacity < 1, "--pcd_init_opacity", "in (0, 1)", opt.pcd_init_opacity)
-        check_option(0 <= opt.prune_max_scale < math.inf, "--prune_max_scale", "finite and at least 0",
-                     opt.prune_max_scale)
+        os.stat(opt.source_path)  # A missing scene ends the run before the first one trains.
+        os.stat(os.path.join(opt.source_path, opt.images))
+        point_clouds = os.path.join(opt.model_path, POINT_CLOUD_DIR)
+        if opt.model_path and os.path.lexists(point_clouds):
+            raise ValueError(f"argument --model_path/-m: {os.strerror(errno.EEXIST)}: {point_clouds!r}")
+        if opt.metrics_only and not opt.eval:
+            raise ValueError("the following arguments are required: --eval")
+        check_resolution(opt)
+        for name, value in (("--pcd_init_opacity", opt.pcd_init_opacity), ("--adam_beta2", opt.adam_beta2)):
+            check_option(0 < c_float(value).value < 1, name, "in (0, 1) as float32", value)
+        for name, value in (("--adam_beta1", opt.adam_beta1), ("--ema_decay", opt.ema_decay),
+                            ("--optimizer_prune_fraction", opt.optimizer_prune_fraction)):
+            check_option(0 <= c_float(value).value < 1, name, "in [0, 1) as float32", value)
+        for name, value in (("--compact_box_mult", opt.compact_box_mult), ("--adam_eps", opt.adam_eps)):
+            check_option(0 < c_float(value).value < math.inf, name, "in (0, inf) as float32", value)
+        check_option(0 <= c_float(opt.prune_max_scale).value < math.inf, "--prune_max_scale",
+                     "in [0, inf) as float32", opt.prune_max_scale)
         for name, value in (("--lambda_dssim", opt.lambda_dssim),
                             ("--probe_split_ratio_threshold", opt.probe_split_ratio_threshold)):
             check_option(0 <= value <= 1, name, "in [0, 1]", value)
-        for name, value in (("--adam_beta1", opt.adam_beta1), ("--ema_decay", opt.ema_decay)):
-            check_option(0 <= c_float(value).value < 1, name, "in [0, 1) as float32", value)
-        check_option(0 < c_float(opt.adam_beta2).value < 1, "--adam_beta2", "in (0, 1) as float32", opt.adam_beta2)
-        check_option(c_float(opt.adam_eps).value > 0, "--adam_eps", "above 0 as float32", opt.adam_eps)
         for name, start, end in (("position", opt.position_lr_init, opt.position_lr_final),
                                  ("scaling", opt.scaling_lr_init, opt.scaling_lr_final),
                                  ("rotation", opt.rotation_lr_init, opt.rotation_lr_final)):
-            check_option(start == end == 0 or 0 < start < math.inf and 0 < end < math.inf, f"--{name}_lr_init",
-                         f"finite and above 0 like --{name}_lr_final, or both 0", f"{start} and {end}")
+            check_option(start == end == 0 or 0 < start < math.inf and 0 < end < math.inf,
+                         f"--{name}_lr_init, --{name}_lr_final", "both above 0 or both 0", f"{start} and {end}")
         for name, value in (("--iterations", opt.iterations), ("--freq_stats_interval", opt.freq_stats_interval),
                             ("--densification_interval", opt.densification_interval),
                             ("--structure_densification_interval", opt.structure_densification_interval),
                             ("--opacity_entropy_stride", opt.opacity_entropy_stride)):
             check_option(value >= 1, name, "at least 1", value)
-        check_option(len(opt.sh_degree_iterations) == 3, "--sh_degree_iterations", "3 iterations",
-                     opt.sh_degree_iterations)
         check_option(len(opt.batch_sizes) == 1 + len(opt.batch_size_until_iter), "--batch_size_until_iter",
                      "one iteration per --batch_sizes value but the last", opt.batch_size_until_iter)
-        check_option(all(1 <= size <= MAX_BATCH_SIZE for size in opt.batch_sizes), "--batch_sizes",
-                     f"in [1, {MAX_BATCH_SIZE}]", opt.batch_sizes)
         scales, scale_ends = opt.res_downscales, opt.res_downscale_until_iter
         check_option(len(scales) == len(scale_ends), "--res_downscale_until_iter",
                      "one iteration per --res_downscales value", scale_ends)
-        check_option(all(1 <= scale < math.inf for scale in scales), "--res_downscales", "finite and at least 1",
-                     scales)
+        check_option(all(1 <= scale <= 32 for scale in scales), "--res_downscales", "in [1, 32]", scales)
         if len(scales) > 1:
             check_option(scales[-1] > 1 and strictly_increasing(scales[::-1]), "--res_downscales",
                          "strictly decreasing and above 1", scales)
@@ -197,6 +205,6 @@ def check_arguments(jobs):
             check_option(not steps or steps[0] >= 1 and strictly_increasing(steps), name,
                          "at least 1 and strictly increasing", steps)
         structure = densification_range(opt, opt.structure_densification_interval)
-        check_option(not (opt.optimizer_prune_fraction and structure and structure[-1] > 32767),
+        check_option(not (opt.optimizer_prune_fraction and structure and structure[-1] > 32767),  # 15 bits hold it.
                      "--optimizer_prune_fraction", "0 with structure densification after iteration 32767",
                      opt.optimizer_prune_fraction)

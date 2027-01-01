@@ -1,12 +1,12 @@
 # InstantGS CUDA training
 
-This directory contains the upstream CUDA trainer from `e2a14b9`. Its Python environment and native extensions are independent of the repository's CPU/Vulkan build. Training is **headless by default**: no GLFW, Vulkan SDK, shader compiler or display is required. See [UPSTREAM.md](UPSTREAM.md) for the original usage and attribution; use the installation steps below instead of its viewer setup.
+This directory contains the upstream CUDA trainer from upstream [jonggul2/InstantGS](https://github.com/jonggul2/InstantGS) `ecabd19`, with local headless-build changes. Its Python environment and native extensions are independent of the repository's CPU/Vulkan build. Training is **headless by default**: no GLFW, Vulkan SDK, shader compiler or display is required. See [UPSTREAM.md](UPSTREAM.md) for the original usage and attribution; use the installation steps below instead of its viewer setup.
 
 ## Before building
 
-- Use Linux x86-64 with an NVIDIA GPU of **compute capability 8.0 or higher**, such as an A100 or L4. A T4 (7.5) or V100 (7.0) cannot execute the warp reductions in `instantgs/common/cuda.cuh` or the `mma.sync.m16n8k16` instruction in `instantgs/rasterizer/backward.cu`. Setting `TORCH_CUDA_ARCH_LIST` cannot fix this. On mixed systems, set `CUDA_VISIBLE_DEVICES` to the compatible GPU before both building and running. The trainer uses visible ordinal 0.
+- Use Linux x86-64 with an NVIDIA GPU of **compute capability 8.0 or higher**, such as an A100 or L4. A T4 (7.5) or V100 (7.0) cannot execute the warp reductions in `instantgs/cuda/common/cuda.cuh` or the `mma.sync.m16n8k16` instruction in `instantgs/cuda/rasterizer/backward.cu`. Setting `TORCH_CUDA_ARCH_LIST` cannot fix this. On mixed systems, set `CUDA_VISIBLE_DEVICES` to the compatible GPU before both building and running. The trainer uses visible ordinal 0.
 - Use CUDA-enabled PyTorch and a matching **full toolkit** (nvcc, runtime headers and CCCL/CUB), not just a driver or PyTorch wheel. Upstream targets Python 3.11, PyTorch 2.8, CUDA 12.9, GCC 11 and NVIDIA driver 575+. CUDA 12.8 with matching PyTorch is another candidate for Colab. Use a toolkit and PyTorch version that support your specific GPU; for example, native Blackwell targets need CUDA 12.8 or newer.
-- **CUDA 12.3 is a lower bound, not a guarantee.** `instantgs/common/launch_graph.h` requires CUDA 12, but `instantgs/common/radix_sort.cu` also uses CUB agent `bit_ordered_type`, missing from the standard CUDA 12.0–12.2 headers and present in CUDA 12.3 (CUB 2.2). These are internal CUB APIs. Prefer upstream versions if compilation fails. Do not mix toolkit and PyTorch CUDA major versions.
+- **CUDA 12.3 is a lower bound, not a guarantee.** `instantgs/cuda/common/launch_graph.h` requires CUDA 12, but `instantgs/cuda/training/radix_sort.cu` also uses CUB agent `bit_ordered_type`, missing from the standard CUDA 12.0–12.2 headers and present in CUDA 12.3 (CUB 2.2). These are internal CUB APIs. Prefer upstream versions if compilation fails. Do not mix toolkit and PyTorch CUDA major versions.
 
 ## Colab or pip
 

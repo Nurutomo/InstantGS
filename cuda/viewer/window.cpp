@@ -1,14 +1,17 @@
 #include "window.h"
-
 #include <GLFW/glfw3.h>
-
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
-
-#include "camera.h"
+#include "presenter.h"
 #include "ui.h"
+#include "common/platform.h"
+#ifdef _WIN32
+#include <imm.h>
+#endif
 
 namespace igs {
 namespace {
@@ -19,8 +22,11 @@ struct Input {
     int w = 0, h = 0, fbw = 0, fbh = 0;
     int saved_x = 0, saved_y = 0, saved_w = 0, saved_h = 0;
     double x = 0, y = 0, wheel = 0;
+    double last_x = 0, last_y = 0;
     bool dirty = true, resize = false, looking = false;
     std::vector<int> keys;
+    std::function<void()> redraw;
+    std::exception_ptr error;
 
     static Input& event(GLFWwindow* window) {
         auto& state = *static_cast<Input*>(glfwGetWindowUserPointer(window));
@@ -58,6 +64,29 @@ struct Input {
         glfwSetMouseButtonCallback(window, [](GLFWwindow* win, int, int, int) { event(win); });
         glfwSetWindowFocusCallback(window, [](GLFWwindow* win, int) { event(win); });
         glfwSetCursorEnterCallback(window, [](GLFWwindow* win, int) { event(win); });
+#ifdef _WIN32
+        // Windows keeps glfwPollEvents busy while a border is dragged. An exception must not cross its C code.
+        glfwSetWindowRefreshCallback(window, [](GLFWwindow* win) {
+            auto& i = event(win);
+            if (!i.redraw || !i.drawable() || i.error) return;
+            try {
+                i.redraw();
+            } catch (...) {
+                i.error = std::current_exception();
+            }
+        });
+#endif
+    }
+
+    void poll() {
+        keep_pointer();
+        glfwPollEvents();
+        if (error) std::rethrow_exception(error);
+    }
+
+    void keep_pointer() {
+        last_x = x;
+        last_y = y;
     }
 
     void fullscreen(GLFWwindow* window) {
@@ -134,8 +163,7 @@ struct Navigation {
         input.keys.clear();
     }
 
-    void advance(GLFWwindow* window, Input& input, const Panel& panel, bool mouse_taken, double dt,
-                 double prev_x, double prev_y) {
+    void advance(GLFWwindow* window, Input& input, const Panel& panel, bool mouse_taken, double dt) {
         const bool looking = panel.camera == CameraMode::Free && (input.looking || !mouse_taken) &&
                              glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
         if (looking != input.looking) {
@@ -143,7 +171,7 @@ struct Navigation {
             glfwGetCursorPos(window, &input.x, &input.y);
             input.looking = looking;
         } else if (looking) {
-            free.look(input.x - prev_x, input.y - prev_y);
+            free.look(input.x - input.last_x, input.y - input.last_y);
         }
         if (looking && input.wheel) free.scale_speed(input.wheel);
         input.wheel = 0;
@@ -165,7 +193,7 @@ struct Navigation {
 [[noreturn]] void glfw_fail(const std::string& operation) {
     const char* text = nullptr;
     glfwGetError(&text);
-    throw std::runtime_error(operation + ": " + (text ? text : "unknown GLFW error"));
+    throw std::runtime_error(operation + ": " + text);
 }
 
 struct Window {
@@ -189,26 +217,28 @@ struct Window {
         glfwTerminate();
     }
 
-    void init(const ModelFolder& model, const PlyGaussians& ply, const WindowSpec& spec) {
+    void init(const ModelFolder& model, const PlyGaussians& ply, int device, int width, int height) {
+#ifdef _WIN32
+        ImmDisableIME(0);  // An input method, as for Korean, would take the letter keys.
+#endif
         if (!glfwInit()) glfw_fail("glfwInit");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        handle = glfwCreateWindow(spec.width, spec.height, "instantgs-viewer", nullptr, nullptr);
+        handle = glfwCreateWindow(width, height, "instantgs-viewer", nullptr, nullptr);
         if (!handle) glfw_fail("glfwCreateWindow");
         input.init(handle);
         uint32_t count = 0;
         const char** exts = glfwGetRequiredInstanceExtensions(&count);
-        if (!exts) glfw_fail("glfwGetRequiredInstanceExtensions");
         vk.create_instance(std::vector<const char*>(exts, exts + count));
         vk_check(glfwCreateWindowSurface(vk.instance, handle, nullptr, &surface), "glfwCreateWindowSurface");
-        vk.create_device(spec.device, surface);
+        vk.create_device(device, surface);
         presenter.init_window(vk, surface, input.fbw, input.fbh);
         graphics.init(vk, model, ply, points);
-        overlay.init(handle, vk, presenter);
+        overlay.init(handle, vk, presenter.render_pass());
     }
 };
 
 struct RenderRate {
-    uint64_t first = 0, last = UINT64_MAX;
+    uint64_t first = 0;
     double start = 0, ms = 0;
     int count = 0;
 
@@ -220,8 +250,8 @@ struct RenderRate {
     }
 
     void update(Panel& panel, const FrameTiming& timing, double now) {
-        if (timing.frame >= first && timing.frame != last && timing.render_ms > 0 && panel.mode == GraphicsMode::Splats) {
-            last = timing.frame;
+        if (timing.frame >= first && timing.render_ms > 0) {
+            first = timing.frame + 1;
             ms += timing.render_ms;
             ++count;
         }
@@ -234,115 +264,137 @@ struct RenderRate {
     }
 };
 
-}  // namespace
-
-void run_window(const ModelFolder& model, const PlyGaussians& ply, const WindowSpec& spec) {
-    Navigation nav;
-    nav.follow.build(model.train_cameras, model.cameras_extent);
-    nav.free.reset(model.train_cameras.front(), model.cameras_extent);
-    nav.free.level_up(model.train_cameras);
-    const auto path = model.model_path + "/input.ply";
-    Panel panel;
-    panel.gaussians = ply.count;
-    panel.camera_count = model.train_cameras.size();
-    std::error_code ec;
-    panel.points_available = std::filesystem::is_regular_file(path, ec);
-
-    Window window;
-    window.init(model, ply, spec);
-    auto& input = window.input;
-    auto& pr = window.presenter;
-    auto& overlay = window.overlay;
-    GLFWwindow* handle = window.handle;
-    RenderRate rate;
-    WinFrame current;
-    bool open = false, pending_splats = false;
-    const ResolveFn no_resolve;
-    auto finish = [&] {
-        if (!open) return;
-        pr.submit(current, pending_splats ? spec.resolve : no_resolve);
-        if (!pr.present(current)) input.resize = true;
-        open = false;
-    };
-    GraphicsFrame draw{&window.graphics};
-    const RenderFn render = [&](void* rgba, size_t pitch, int w, int h, cudaStream_t stream) {
-        spec.render(rgba, pitch, w, h, stream, draw.camera, panel.scale);
-    };
-    const RenderFn no_render;
-    const OverlayFn record = [&](VkCommandBuffer cb) { if (!panel.hidden) overlay.record(cb); };
-    double previous = glfwGetTime(), last_ui = previous;
-    rate.start = previous;
-    while (!glfwWindowShouldClose(handle)) {
-        const double x = input.x, y = input.y;
-        glfwPollEvents();
-        nav.keys(handle, input, panel, overlay);
-        if (glfwWindowShouldClose(handle)) break;
-        if (!input.drawable()) {
+class FrameLoop {
+public:
+    FrameLoop(const ModelFolder& model, const PlyGaussians& ply, Renderer& renderer, int device)
+        : renderer_(renderer), points_path_(model.model_path + "/input.ply") {
+        nav_.free.reset(model.train_cameras, model.cameras_extent);
+        nav_.follow.build(model.train_cameras, model.cameras_extent);
+        std::error_code ec;
+        panel_.points_available = std::filesystem::is_regular_file(points_path_, ec);
+        panel_.gaussians = ply.count;
+        panel_.camera_count = model.train_cameras.size();
+        window_.init(model, ply, device, nav_.free.pose.native_w, nav_.free.pose.native_h);
+        input_.redraw = [this] {
+            frame();
             finish();
-            glfwWaitEvents();
-            previous = glfwGetTime();
-            continue;
-        }
-        if (input.resize) {
-            finish();
-            pr.resize(input.fbw, input.fbh);
-            rate.reset(panel, current.frame + 1);
-            overlay.set_image_count(pr.min_image_count());
-            input.resize = false;
-            input.dirty = true;
-        }
-        const double now = glfwGetTime();
-        nav.advance(handle, input, panel, !panel.hidden && overlay.wants_mouse(), std::min(now - previous, .1), x, y);
-        previous = now;
-        if (input.dirty || now - last_ui >= 1.0 / 30) {
-            panel.paused = nav.follow.paused;
-            const auto key = nav.follow.paused ? nav.follow.at_key() : -1;
-            panel.camera_index = key >= 0 ? size_t(key) : nav.follow.key_before();
-            const float old_scale = panel.scale;
-            const auto old_mode = panel.mode;
-            const auto action = overlay.build(panel, input.w, input.h, pr.width(), pr.height(), now - last_ui);
-            nav.apply(action, panel);
-            input.dirty = action != Action::None;
-            last_ui = now;
-            // Finish any redraw that still needs the old Gaussian scale.
-            if (old_scale != panel.scale || old_mode != panel.mode) {
+            input_.keep_pointer();
+        };
+    }
+
+    void run() {
+        rate_.start = previous_ = last_ui_ = glfwGetTime();
+        while (!glfwWindowShouldClose(window_.handle)) {
+            input_.poll();
+            nav_.keys(window_.handle, input_, panel_, window_.overlay);
+            if (glfwWindowShouldClose(window_.handle)) break;
+            if (!input_.drawable()) {
                 finish();
-                if (panel.mode == GraphicsMode::Points && window.points.empty()) {
-                    try {
-                        window.points = load_points(path);
-                        if (window.points.empty()) throw std::runtime_error(path + ": vertex count must be at least 1, got 0");
-                    } catch (const std::exception& e) {
-                        std::fprintf(stderr, "Initial Points unavailable: %s\n", e.what());
-                        panel.points_available = false;
-                        panel.mode = old_mode;
-                    }
-                }
-                rate.reset(panel, current.frame + 1);
-                input.dirty = true;
-                if (input.resize) continue;
+                glfwWaitEvents();
+                previous_ = glfwGetTime();
+                continue;
             }
+            frame();
         }
+        finish();
+        presenter_.drain();
+    }
 
-        draw.camera = camera_of(panel.camera == CameraMode::Free ? nav.free.pose : nav.follow.pose(),
-                                pr.width(), pr.height());
-        draw.mode = panel.mode;
-        draw.show_cameras = panel.cameras;
-        draw.point_size = 2;
-        draw.ellipsoid_scale = panel.scale;
-        const bool splats = panel.mode == GraphicsMode::Splats;
+private:
+    Renderer& renderer_;
+    const std::string points_path_;
+    Navigation nav_;
+    Panel panel_;
+    RenderRate rate_;
+    Window window_;
+    Input& input_ = window_.input;
+    Presenter& presenter_ = window_.presenter;
+    WinFrame current_;
+    bool open_ = false;
+    double previous_ = 0, last_ui_ = 0;
+
+    void frame() {
+        if (input_.resize && !resize()) return;
+        const double now = glfwGetTime();
+        nav_.advance(window_.handle, input_, panel_, !panel_.hidden && window_.overlay.wants_mouse(),
+                     std::min(now - previous_, .1));
+        previous_ = now;
+        if (input_.dirty || now - last_ui_ >= 1.0 / 30) update_panel(now);
+        draw();
+        rate_.update(panel_, presenter_.last_timing(), now);
+    }
+
+    bool resize() {
+        finish();
+        // Windows minimizes the surface before its size event arrives.
+        if (!presenter_.resize(input_.fbw, input_.fbh)) return false;
+        rate_.reset(panel_, current_.frame + 1);
+        input_.resize = false;
+        input_.dirty = true;
+        return true;
+    }
+
+    void update_panel(double now) {
+        panel_.paused = nav_.follow.paused;
+        const auto key = nav_.follow.paused ? nav_.follow.at_key() : -1;
+        panel_.camera_index = key >= 0 ? size_t(key) : nav_.follow.key_before();
+        const float scale = panel_.scale;
+        const auto mode = panel_.mode;
+        const auto action = window_.overlay.build(panel_, input_.w, input_.h, presenter_.width(), presenter_.height(),
+                                                  now - last_ui_);
+        nav_.apply(action, panel_);
+        input_.dirty = action != Action::None;
+        last_ui_ = now;
+        if (panel_.scale == scale && panel_.mode == mode) return;
+        if (panel_.mode == GraphicsMode::Points && !load_points_once()) panel_.mode = mode;
+        rate_.reset(panel_, current_.frame + 1);
+        input_.dirty = true;
+    }
+
+    bool load_points_once() {
+        if (!window_.points.empty()) return true;
+        try {
+            window_.points = load_points(points_path_);
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "instantgs-viewer: %s\n", e.what());
+            panel_.points_available = false;
+            return false;
+        }
+    }
+
+    void draw() {
+        const Pose pose = panel_.camera == CameraMode::Free ? nav_.free.pose : nav_.follow.pose();
+        const GraphicsFrame scene{&window_.graphics, camera_of(pose, presenter_.width(), presenter_.height()),
+                                  panel_.mode, panel_.cameras, panel_.scale};
+        RenderFn render;
+        if (scene.mode == GraphicsMode::Splats)
+            render = [&](const SharedImage& target, int width, int height, RenderQueue& queue) {
+                renderer_.render(target, width, height, queue, scene.camera, panel_.scale);
+            };
         // Queue the next render before waiting for the previous pair count.
         WinFrame next;
-        pr.begin(next, splats ? render : no_render);
+        presenter_.begin(next, render);
         finish();
-        pr.acquire_record(next, record, draw);
-        current = next;
-        open = true;
-        pending_splats = splats;
-        if (current.out_of_date || input.resize) finish();
-        rate.update(panel, pr.last_timing(), now);
+        presenter_.acquire_record(next, [&](VkCommandBuffer cb) { if (!panel_.hidden) window_.overlay.record(cb); },
+                                  scene);
+        current_ = next;
+        open_ = true;
+        if (current_.out_of_date || input_.resize) finish();
     }
-    finish();
-    pr.drain();
+
+    void finish() {
+        if (!open_) return;
+        presenter_.submit(current_, [&] { return renderer_.resolve(); });
+        if (!presenter_.present(current_)) input_.resize = true;
+        open_ = false;
+    }
+};
+
+}  // namespace
+
+void run_window(const ModelFolder& model, const PlyGaussians& ply, Renderer& renderer, int device) {
+    FrameLoop(model, ply, renderer, device).run();
 }
 
 }  // namespace igs

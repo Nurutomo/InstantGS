@@ -1,37 +1,56 @@
 #pragma once
 
-#include "common/quantization.cuh"
+#include "model.h"
+#include "common/formats.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
-// Pack PLY f_rest [P, 3, 15] for ShRestReader. Each channel and coefficient
-// shares one exponent per block, chosen to fit the largest magnitude in int8.
-inline std::vector<signed char> quantizeShRest(const float* f_rest, size_t P) {
-    const size_t N = wholeExponentBlocks(P);
-    std::vector<signed char> codes((size_t)kShRestRows * N, 0);
-    constexpr int coefficients = kShRestValues / 3;
-    for (size_t row0 = 0; row0 < N; row0 += kExponentBlockGaussians) {
-        for (int j = 0; j < coefficients; ++j)
-            for (int k = 0; k < 3; ++k) {
-                const size_t end = std::min(P, row0 + kExponentBlockGaussians);
-                const float* source = f_rest + k * coefficients + j;   // row p at p * kShRestValues
-                float amax = 0.0f;
-                for (size_t p = row0; p < end; ++p) amax = std::max(amax, std::fabs(source[p * kShRestValues]));
-                uint32_t bits;
-                std::memcpy(&bits, &amax, sizeof(bits));
-                const int s = std::max(-126, (int)(bits >> 23) - ((bits & 0x7FFFFFu) <= 0x7E0000u ? 133 : 132));
-                // ShRestReader loads one RG pair per vertex, then blue from its own row.
-                const bool paired = k < 2;
-                signed char* channel = shRestRow(codes.data(), j, row0) + (paired ? k : kShBlueOffset);
-                for (size_t p = row0; p < end; ++p)
-                    channel[(paired ? 2 : 1) * (p - row0)]
-                        = (signed char)std::nearbyint(std::ldexp(source[p * kShRestValues], -s));
-                recordRow<kShRestRows>(codes.data(), kShRestValues, row0)[kShExponentWordBytes * j + k]
-                    = (signed char)s;
+namespace igs {
+
+template <typename Fill>
+std::vector<signed char> sh_rest_records(size_t P, const Fill& fill) {
+    std::vector<signed char> records(kShRestRows * wholeExponentBlocks(P), 0);
+    for (size_t first = 0; first < P; first += kExponentBlockGaussians) {
+        signed char* const codes = &records[kShRestRows * first];
+        for (int j = 0; j < kShRestCoefficients; ++j)
+            for (int k = 0; k < kShChannels; ++k) {
+                const int byte = kShChannels * j + k, word = byte / 4;
+                codes[kShRestValues * kExponentBlockGaussians + 4 * j + k]
+                    = fill(k * kShRestCoefficients + j, first, std::min<size_t>(kExponentBlockGaussians, P - first),
+                           codes + 4 * word * kExponentBlockGaussians + byte % 4, word < kShRestWords ? 4 : 1);
             }
     }
-    return codes;
+    return records;
 }
+
+inline auto pack_sh_rest(const signed char* f_rest, const signed char* exponents, size_t P) {
+    return sh_rest_records(P, [=](int column, size_t first, size_t count, signed char* codes, int stride) {
+        for (size_t i = 0; i < count; ++i) codes[stride * i] = f_rest[(first + i) * kShRestValues + column];
+        return exponents[first / kExponentBlockGaussians * kShRestValues + column];
+    });
+}
+
+inline auto quantize_sh_rest(const float* f_rest, size_t P) {
+    return sh_rest_records(P, [=](int column, size_t first, size_t count, signed char* codes, int stride) {
+        const float* const values = f_rest + first * kShRestValues + column;
+        float amax = 0.0f;
+        for (size_t i = 0; i < count; ++i) amax = std::max(amax, std::fabs(values[i * kShRestValues]));
+        uint32_t bits;
+        std::memcpy(&bits, &amax, sizeof(bits));
+        const int exponent = shRestExponent(bits);
+        for (size_t i = 0; i < count; ++i)
+            codes[stride * i] = (signed char)std::nearbyint(std::ldexp(values[i * kShRestValues], -exponent));
+        return (signed char)exponent;
+    });
+}
+
+inline auto sh_rest_records(const PlyGaussians& g) {
+    const size_t P = (size_t)g.count;
+    return g.f_rest.empty() ? pack_sh_rest(g.f_rest_codes.data(), g.f_rest_exponents.data(), P)
+                            : quantize_sh_rest(g.f_rest.data(), P);
+}
+
+}  // namespace igs

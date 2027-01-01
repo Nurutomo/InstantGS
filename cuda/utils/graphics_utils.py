@@ -1,4 +1,3 @@
-import math
 from typing import NamedTuple
 import numpy as np
 
@@ -19,11 +18,3 @@ def world_to_camera(rotation, translation, *, dtype=np.float64):
 
 def camera_to_world(rotation, translation):
     return np.linalg.inv(world_to_camera(rotation, translation))
-
-
-def fov2focal(fov, pixels):
-    return pixels / (2 * math.tan(fov / 2))
-
-
-def focal2fov(focal, pixels):
-    return 2 * math.atan(pixels / (2 * focal))

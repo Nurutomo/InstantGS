@@ -1,73 +1,80 @@
 #pragma once
-#include <ATen/ops/empty.h>
 #include <ATen/core/Tensor.h>
-#include <tuple>
+#include <map>
 #include <utility>
 #include <vector>
+#include "common/formats.h"
+#include "rasterizer/draw.h"
+#include "tensors.h"
 
 namespace instantgs {
-
-using ImageStackIndex = std::pair<at::Tensor, int64_t>;
 
 struct Camera {
   int64_t uid;
   int image_height, image_width;
-  at::Tensor world_view_transform, camera_center, view_rotation;
+  at::Tensor world_view_transform, camera_center;
   float tanfovx, tanfovy;
-  ImageStackIndex image_stack_index;
-  at::Tensor target;
+  at::Tensor full_image, target;
 };
+
+constexpr at::ScalarType renderImageDtype(FORWARD::Variant variant)
+{
+  return variant == FORWARD::Variant::kRenderFP16 ? at::kHalf : at::kByte;
+}
 
 struct ForwardSettings {
   at::Tensor background;
-  float compact_box_mult;
+  float compact_box_mult, depth_scale;
 };
 
-struct ForwardScratch {
-  at::Tensor geom, binning, img, sample;
+inline CudaRasterizer::Cameras drawCameras(const Camera& camera, const ForwardSettings& settings)
+{
+  return {1, camera.world_view_transform.data_ptr<float>(), camera.camera_center.data_ptr<float>(), &camera.tanfovx,
+      &camera.tanfovy, CameraImageIndices{}, settings.depth_scale};
+}
 
-  explicit ForwardScratch(const at::TensorOptions& options)
-      : geom(at::empty({0}, options.dtype(at::kByte))),
-        binning(at::empty({0}, options.dtype(at::kByte))),
-        img(at::empty({0}, options.dtype(at::kByte))),
-        sample(at::empty({0}, options.dtype(at::kByte))) {}
-};
+at::Tensor renderForward(FORWARD::Variant variant, const ForwardSettings& settings,
+  const GaussianParameters& parameters, const Camera& camera, int degree, ForwardScratch& scratch,
+  const at::Tensor& color_buffer);
 
 struct ActiveShDegree {
   int value = 0;
 };
 
-struct GaussianParameters {
-  at::Tensor xyz, opacity, scaling, rotation, dc, sh_rest;
-};
-
 struct IterationSettings {
-  int batch_size;
   bool collect_frequency_stats, collect_densification_stats;
-  double entropy_weight;
+  float entropy_weight;
   bool use_sparse_adam;
   int sh_degree;
   float scale_reg;
 };
 
-struct IterationSettingsTable {
-  std::vector<IterationSettings> steps;
-};
-
 using StackedCameraTransforms = std::pair<at::Tensor, at::Tensor>;
 
 struct DrawShape {
-  int batch, height, width;
-  bool operator<(const DrawShape& other) const
-  {
-    return std::tie(batch, height, width) < std::tie(other.batch, other.height, other.width);
-  }
+  int views, height, width;
 };
+
+struct TrainingDrawArgs {
+  DrawShape shape;
+  at::Tensor viewmatrix, campos;
+  std::vector<float> tan_fovx, tan_fovy;
+  CameraImageIndices image_indices{};
+};
+
+inline CudaRasterizer::Cameras drawCameras(const TrainingDrawArgs& draw, const ForwardSettings& settings)
+{
+  return {draw.shape.views, draw.viewmatrix.data_ptr<float>(), draw.campos.data_ptr<float>(), draw.tan_fovx.data(),
+      draw.tan_fovy.data(), draw.image_indices, settings.depth_scale};
+}
 
 struct CameraDraw {
   int64_t iteration;
   DrawShape shape;
   std::vector<size_t> cameras;
 };
+
+// By height and width.
+using StructureCameraGroups = std::map<std::pair<int, int>, std::vector<size_t>>;
 
 }
