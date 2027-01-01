@@ -83,7 +83,11 @@ if(INSTANTGS_REQUIRE_VULKAN AND (NOT INSTANTGS_BUILD_VULKAN OR NOT Vulkan_FOUND 
 endif()
 if(INSTANTGS_BUILD_VULKAN AND Vulkan_FOUND AND GLSLANG_VALIDATOR)
   set(INSTANTGS_HAVE_VULKAN ON)
-  find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+  # Eigen 5's package config rejects version requests from earlier major releases.
+  find_package(Eigen3 REQUIRED NO_MODULE)
+  if(Eigen3_VERSION VERSION_LESS 3.3)
+    message(FATAL_ERROR "Vulkan SfM requires Eigen 3.3 or newer (found ${Eigen3_VERSION})")
+  endif()
   add_library(instantgs_vulkan
       src/sfm/colmap_writer.cpp
       src/sfm/features.cpp
