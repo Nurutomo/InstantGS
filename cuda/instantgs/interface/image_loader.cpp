@@ -12,6 +12,7 @@
 #include <immintrin.h>
 #include <jpeglib.h>
 #include <libdeflate.h>
+#include "common/platform.h"
 
 namespace py = pybind11;
 
@@ -34,12 +35,12 @@ struct Planes {
   int width, height;
 };
 
-// Two neighbouring weights, each split into high << kLowWeightBits | low. Low and high hold two 16-bit factors each.
+// Two neighboring weights, each split into high << kLowWeightBits | low. Low and high hold two 16-bit factors each.
 struct WeightPair {
   uint32_t low, high;
 };
 
-// 16-bit values [channel][row][2 neighbouring pixels].
+// 16-bit values [channel][row][2 neighboring pixels].
 struct alignas(kVectorBytes) PixelPairs {
   __m256i channels[kChannels];
 };
@@ -54,6 +55,7 @@ double bicubic(double x)
 }
 
 // The weights and their rounding are those of Pillow. Output i sums counts[i] pairs of inputs from starts[i].
+// The starts of a block have one parity: its outputs read the same pairs.
 struct ResizeWeights {
   int max_pairs;
   std::vector<int> starts, ends, counts;
@@ -116,7 +118,7 @@ struct WeightedSums {
 void pairPixels(const uint8_t* input, size_t stride, int width, PixelPairs* pairs)
 {
   // Bytes [R0 G0 R1 G1], [B0 R2 B1 R3] and [G2 B2 G3 B3] of 4 pixels.
-  const __m256i neighbours = _mm256_broadcastsi128_si256(
+  const __m256i neighbors = _mm256_broadcastsi128_si256(
       _mm_setr_epi8(0, 1, 3, 4, 2, 6, 5, 9, 7, 8, 10, 11, -1, -1, -1, -1));
   const __m256i low_bytes = _mm256_set1_epi16(0xFF);
   for (int x = 0; x < width; x += 4, input += 4 * kChannels, pairs += 2) {
@@ -124,7 +126,7 @@ void pairPixels(const uint8_t* input, size_t stride, int width, PixelPairs* pair
     for (int row = 0; row < 4; ++row)
       rows[row] = _mm256_shuffle_epi8(_mm256_set_m128i(
           _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + (row + 4) * stride)),
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + row * stride))), neighbours);
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + row * stride))), neighbors);
     const __m256i even = _mm256_unpacklo_epi32(rows[0], rows[2]), odd = _mm256_unpacklo_epi32(rows[1], rows[3]);
     const __m256i red_green = _mm256_unpacklo_epi32(even, odd), blue_red = _mm256_unpackhi_epi32(even, odd);
     const __m256i green_blue = _mm256_unpacklo_epi32(
@@ -202,42 +204,44 @@ void splitRow(const uint8_t* input, size_t width, size_t plane_size, uint8_t* ou
 void undoFilters(const uint8_t* input, size_t input_stride, int pixel_bytes, int width, uint8_t* output,
                  size_t output_stride)
 {
-  typedef uint32_t Pixels __attribute__((vector_size(kVectorBytes)));
-  typedef uint8_t Bytes __attribute__((vector_size(kVectorBytes)));
   const auto load = [&](const uint8_t* bytes, size_t step) {
-    Pixels pixels;
-    for (int row = 0; row < kBlockRows; ++row) {
-      uint32_t pixel;
-      std::memcpy(&pixel, bytes + row * step, sizeof(pixel));
-      pixels[row] = pixel;
-    }
-    return pixels;
+    alignas(kVectorBytes) uint32_t pixels[kBlockRows];
+    for (int row = 0; row < kBlockRows; ++row)
+      std::memcpy(&pixels[row], bytes + row * step, sizeof(uint32_t));
+    return _mm256_load_si256(reinterpret_cast<const __m256i*>(pixels));
   };
-  const Pixels rows = {0, 1, 2, 3, 4, 5, 6, 7}, rows_above = {7, 0, 1, 2, 3, 4, 5, 6};
-  const Bytes zero = {}, filter = reinterpret_cast<Bytes>((load(input, input_stride) & 0xFF) * 0x01010101);
+  const auto at_least = [](__m256i a, __m256i b) { return _mm256_cmpeq_epi8(_mm256_max_epu8(a, b), a); };
+  const __m256i rows = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  const __m256i rows_above = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+  const __m256i filter = _mm256_shuffle_epi8(load(input, input_stride), _mm256_broadcastsi128_si256(
+      _mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12)));
+  const auto is_filter = [&](uint8_t type) { return _mm256_cmpeq_epi8(filter, _mm256_set1_epi8(type)); };
+  const __m256i is_left = is_filter(kLeft), is_up = is_filter(kUp);
+  const __m256i is_average = is_filter(kAverage), is_paeth = is_filter(kPaeth);
   const uint8_t* const above = output + (kBlockRows - 1) * output_stride;
-  Bytes left = zero, corner = zero;
+  __m256i left = _mm256_setzero_si256(), corner = left;
   for (int step = 0; step < width + kBlockRows - 1; ++step) {
-    const Pixels filtered = load(input + 1 + step * pixel_bytes, input_stride - pixel_bytes) & (rows <= step);
-    Pixels pixels = __builtin_shuffle(reinterpret_cast<Pixels>(left), rows_above);
-    std::memcpy(&pixels, above + step * kChannels, sizeof(int32_t));
-    const Bytes up = reinterpret_cast<Bytes>(pixels);
-    const Bytes average = (left & up) + ((left ^ up) >> 1);
-    const Bytes low = left < up ? left : up, high = left < up ? up : left;
-    const Bytes to_low = corner > low ? corner - low : zero, to_high = high > corner ? high - corner : zero;
-    const Bytes low_or_corner = to_low >= to_high && to_low - to_high >= to_high ? low : corner;
-    const Bytes paeth = to_high >= to_low && to_high - to_low >= to_low ? high : low_or_corner;
-    Bytes predicted = filter == kLeft ? left : zero;
-    predicted = filter == kUp ? up : predicted;
-    predicted = filter == kAverage ? average : predicted;
-    predicted = filter == kPaeth ? paeth : predicted;
-    left = reinterpret_cast<Bytes>(filtered) + predicted;
+    const __m256i filtered = _mm256_andnot_si256(_mm256_cmpgt_epi32(rows, _mm256_set1_epi32(step)),
+        load(input + 1 + step * pixel_bytes, input_stride - pixel_bytes));
+    uint32_t pixel_above;
+    std::memcpy(&pixel_above, above + step * kChannels, sizeof(pixel_above));
+    const __m256i up = _mm256_blend_epi32(
+        _mm256_permutevar8x32_epi32(left, rows_above), _mm256_set1_epi32(pixel_above), 1);
+    const __m256i average = _mm256_sub_epi8(_mm256_avg_epu8(left, up),
+        _mm256_and_si256(_mm256_xor_si256(left, up), _mm256_set1_epi8(1)));
+    const __m256i low = _mm256_min_epu8(left, up), high = _mm256_max_epu8(left, up);
+    const __m256i to_low = _mm256_subs_epu8(corner, low), to_high = _mm256_subs_epu8(high, corner);
+    const __m256i low_or_corner = _mm256_blendv_epi8(corner, low, at_least(_mm256_subs_epu8(to_low, to_high), to_high));
+    const __m256i paeth = _mm256_blendv_epi8(low_or_corner, high, at_least(_mm256_subs_epu8(to_high, to_low), to_low));
+    const __m256i predicted = _mm256_or_si256(
+        _mm256_or_si256(_mm256_and_si256(is_left, left), _mm256_and_si256(is_up, up)),
+        _mm256_or_si256(_mm256_and_si256(is_average, average), _mm256_and_si256(is_paeth, paeth)));
+    left = _mm256_add_epi8(filtered, predicted);
     corner = up;
-    pixels = reinterpret_cast<Pixels>(left);
-    for (int row = 0; row < kBlockRows; ++row) {
-      const uint32_t pixel = pixels[row];
-      std::memcpy(output + row * output_stride + (step - row) * kChannels, &pixel, sizeof(pixel));
-    }
+    alignas(kVectorBytes) uint32_t pixels[kBlockRows];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(pixels), left);
+    for (int row = 0; row < kBlockRows; ++row)
+      std::memcpy(output + row * output_stride + (step - row) * kChannels, &pixels[row], sizeof(uint32_t));
   }
 }
 
@@ -303,7 +307,7 @@ void decodeJpeg(std::string_view file, const Planes& output)
   jpeg_error_mgr errors;
   jpeg_decompress_struct info;
   info.err = jpeg_std_error(&errors);
-  errors.error_exit = [](j_common_ptr) { throw std::runtime_error("unsupported image"); };
+  errors.error_exit = [](j_common_ptr) { require(false); };
   errors.emit_message = [](j_common_ptr, int level) { require(level >= 0); };
   jpeg_create_decompress(&info);
   const std::unique_ptr<jpeg_decompress_struct, decltype(&jpeg_destroy_decompress)> owner(
@@ -319,9 +323,10 @@ void decodeJpeg(std::string_view file, const Planes& output)
 
 uint32_t bigEndian(std::string_view bytes)
 {
-  uint32_t value;
-  std::memcpy(&value, bytes.data(), sizeof(value));
-  return __builtin_bswap32(value);
+  uint32_t value = 0;
+  for (const uint8_t byte : bytes.substr(0, sizeof(value)))
+    value = value << 8 | byte;
+  return value;
 }
 
 struct PngChunk {
@@ -355,9 +360,9 @@ void decodePng(std::string_view file, const Planes& output)
 {
   const std::string_view header = takeChunk(file).data;
   const int width = bigEndian(header), height = bigEndian(header.substr(4));
-  const int depth = header[8], colour_type = header[9], interlace = header[12];
-  require(depth == 8 && (colour_type == kRgb || colour_type == kRgba) && interlace == 0);
-  const int pixel_bytes = colour_type == kRgba ? 4 : 3;
+  const int depth = header[8], color_type = header[9], interlace = header[12];
+  require(depth == 8 && (color_type == kRgb || color_type == kRgba) && interlace == 0);
+  const int pixel_bytes = color_type == kRgba ? 4 : 3;
   const std::string data = takeImageData(file);
   const size_t filtered_stride = static_cast<size_t>(width) * pixel_bytes + 1;
   const std::unique_ptr<uint8_t[]> filtered(
@@ -389,7 +394,7 @@ bool decodeImage(const ByteArray& file, ByteArray output)
   const std::string_view bytes(reinterpret_cast<const char*>(file.data()), file.size());
   const Planes planes{output.mutable_data(), static_cast<int>(output.shape(2)), static_cast<int>(output.shape(1))};
   const py::gil_scoped_release release;
-  if (!__builtin_cpu_supports("avx2"))
+  if (!hasAvx2())
     return false;
   try {
     if (bytes.substr(0, kPngStart.size()) == kPngStart)

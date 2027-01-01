@@ -1,5 +1,4 @@
 #pragma once
-// A small JSON reader (objects, arrays, strings, numbers, true/false/null) for cameras.json and config.json.
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -17,37 +16,30 @@ struct Value {
     std::map<std::string, Value> obj;
     std::string name;
 
-    [[noreturn]] void fail(const std::string& expected) const {
+    const Value& of(Kind expected) const {
         constexpr const char* kinds[] = {"null", "a bool", "a number", "a string", "an array", "an object"};
-        throw std::runtime_error(name + " must be " + expected + ", got " + kinds[kind]);
+        if (kind != expected)
+            throw std::runtime_error(name + " must be " + kinds[expected] + ", got " + kinds[kind]);
+        return *this;
     }
-
     const Value& at(const std::string& key) const {
         auto it = obj.find(key);
-        if (it == obj.end()) throw std::runtime_error(name + " key '" + key + "' must be present, got none");
+        if (it == obj.end()) throw std::runtime_error(name + ": missing key '" + key + "'");
         return it->second;
     }
-    double number() const {
-        if (kind != Number) fail("a number");
-        return num;
-    }
-    const std::string& string() const {
-        if (kind != String) fail("a string");
-        return str;
-    }
-    const std::vector<Value>& array() const {
-        if (kind != Array) fail("an array");
-        return arr;
-    }
+    bool boolean() const { return of(Bool).b; }
+    double number() const { return of(Number).num; }
+    const std::string& string() const { return of(String).str; }
+    const std::vector<Value>& array() const { return of(Array).arr; }
 };
 
 class Parser {
 public:
-    Parser(const std::string& text, const std::string& file) : s_(text), file_(file + ": ") {}
+    Parser(const std::string& text, const std::string& file) : s_(text), file_(file) {}
     Value parse() {
-        Value v = value("content");
+        Value v = value(file_);
         ws();
-        if (i_ != s_.size()) fail("the end of the file");
+        if (i_ != s_.size()) fail("Extra data");
         return v;
     }
 
@@ -57,57 +49,49 @@ private:
     size_t i_ = 0;
 
     [[noreturn]] void fail(const std::string& what) const {
-        throw std::runtime_error(file_ + "JSON at offset " + std::to_string(i_) + " must be " + what + ", got " +
-                                 (i_ < s_.size() ? "'" + s_.substr(i_, 1) + "'" : "the end of the file"));
+        throw std::runtime_error(file_ + ": " + what + " (char " + std::to_string(i_) + ")");
     }
     void ws() {
         while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\n' || s_[i_] == '\r' || s_[i_] == '\t')) ++i_;
     }
-    bool lit(const char* w) {
-        size_t n = 0;
-        while (w[n]) ++n;
-        if (s_.compare(i_, n, w) != 0) return false;
-        i_ += n;
+    bool lit(const std::string& w) {
+        if (s_.compare(i_, w.size(), w) != 0) return false;
+        i_ += w.size();
         return true;
+    }
+    bool take(char c) {
+        ws();
+        if (s_[i_] != c) return false;
+        ++i_;
+        return true;
+    }
+    template <class Item>
+    void items(char close, const Item& item) {
+        ++i_;
+        if (take(close)) return;
+        do item(); while (take(','));
+        if (!take(close)) fail("Expecting ',' delimiter");
     }
     Value value(const std::string& name) {
         ws();
-        if (i_ >= s_.size()) fail("a value");
         Value v;
-        v.name = file_ + name;
+        v.name = name;
         const char c = s_[i_];
         if (c == '{') {
             v.kind = Value::Object;
-            ++i_;
-            ws();
-            if (i_ < s_.size() && s_[i_] == '}') { ++i_; return v; }
-            for (;;) {
+            items('}', [&] {
                 ws();
-                if (i_ >= s_.size() || s_[i_] != '"') fail("an object key");
-                std::string k = string_body();
-                ws();
-                if (i_ >= s_.size() || s_[i_] != ':') fail("':'");
-                ++i_;
-                if (v.obj.count(k)) fail("the only value of key '" + k + "'");
-                v.obj[k] = value(k);
-                ws();
-                if (i_ < s_.size() && s_[i_] == ',') { ++i_; continue; }
-                if (i_ < s_.size() && s_[i_] == '}') { ++i_; return v; }
-                fail("',' or '}'");
-            }
+                if (s_[i_] != '"') fail("Expecting property name enclosed in double quotes");
+                const std::string k = string_body();
+                if (!take(':')) fail("Expecting ':' delimiter");
+                v.obj[k] = value(file_ + ": " + k);
+            });
+            return v;
         }
         if (c == '[') {
             v.kind = Value::Array;
-            ++i_;
-            ws();
-            if (i_ < s_.size() && s_[i_] == ']') { ++i_; return v; }
-            for (;;) {
-                v.arr.push_back(value(name));
-                ws();
-                if (i_ < s_.size() && s_[i_] == ',') { ++i_; continue; }
-                if (i_ < s_.size() && s_[i_] == ']') { ++i_; return v; }
-                fail("',' or ']'");
-            }
+            items(']', [&] { v.arr.push_back(value(name)); });
+            return v;
         }
         if (c == '"') { v.kind = Value::String; v.str = string_body(); return v; }
         if (lit("true")) { v.kind = Value::Bool; v.b = true; return v; }
@@ -118,11 +102,11 @@ private:
             char* end = nullptr;
             v.kind = Value::Number;
             v.num = std::strtod(begin, &end);
-            if (end == begin) fail("a number");
+            if (end == begin) fail("Expecting value");
             i_ += (size_t)(end - begin);
             return v;
         }
-        fail("a value");
+        fail("Expecting value");
     }
     std::string string_body() {
         ++i_;
@@ -130,19 +114,16 @@ private:
         while (i_ < s_.size() && s_[i_] != '"') {
             char c = s_[i_++];
             if (c != '\\') { out += c; continue; }
-            if (i_ >= s_.size()) fail("an escape character");
             c = s_[i_++];
             switch (c) {
-                case '"': out += '"'; break;
-                case '\\': out += '\\'; break;
-                case '/': out += '/'; break;
+                case '"': case '\\': case '/': out += c; break;
                 case 'b': out += '\b'; break;
                 case 'f': out += '\f'; break;
                 case 'n': out += '\n'; break;
                 case 'r': out += '\r'; break;
                 case 't': out += '\t'; break;
                 case 'u': {
-                    if (i_ + 4 > s_.size()) fail("four hex digits");
+                    if (i_ + 4 > s_.size()) fail("Invalid \\uXXXX escape");
                     unsigned cp = (unsigned)std::stoul(s_.substr(i_, 4), nullptr, 16);
                     i_ += 4;
                     if (cp >= 0xD800 && cp < 0xDC00 && i_ + 6 <= s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
@@ -153,10 +134,10 @@ private:
                     utf8(out, cp);
                     break;
                 }
-                default: --i_; fail("an escape character");
+                default: --i_; fail("Invalid \\escape");
             }
         }
-        if (i_ >= s_.size()) fail("a closing '\"'");
+        if (i_ >= s_.size()) fail("Unterminated string");
         ++i_;
         return out;
     }
@@ -164,7 +145,8 @@ private:
         if (cp < 0x80) out += (char)cp;
         else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
         else if (cp < 0x10000) {
-            out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+            out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
         } else {
             out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F));
             out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));

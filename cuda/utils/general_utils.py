@@ -2,6 +2,7 @@ import random
 import sys
 import time
 from datetime import datetime
+import instantgs_context
 import numpy as np
 import torch
 
@@ -32,15 +33,12 @@ class TimestampedOutput:
 
 def safe_state(silent):
     if isinstance(sys.stdout, TimestampedOutput):
-        sys.stdout.silent = silent
-        sys.stdout.at_line_start = True
-    else:
-        sys.stdout = TimestampedOutput(sys.stdout, silent)
+        sys.stdout = sys.stdout.stream
+    sys.stdout = TimestampedOutput(sys.stdout, silent)
     random.seed(0)
     np.random.seed(0)
-    torch.cuda.init()
+    torch.empty(0, device=instantgs_context.TENSOR_DEVICE)  # Starts torch's CUDA. Vulkan needs nothing.
     torch.manual_seed(0)
-    torch.cuda.set_device(0)
 
 
 def minutes_seconds(seconds):

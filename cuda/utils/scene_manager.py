@@ -1,5 +1,8 @@
+import atexit
+import gc
 import os
-from concurrent.futures import ThreadPoolExecutor
+import sys
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 from utils.image_prefetch import ImagePrefetch, decode_pool
 
@@ -13,25 +16,32 @@ class SceneManager:
 
     def start_prefetch(self, job):
         prefetch = ImagePrefetch(self.pool, job.resolution)
-        cam_extrinsics = prefetch.start(os.path.abspath(job.source_path), job.images) if self.training else None
-        return prefetch, cam_extrinsics
+        if self.training:
+            prefetch.start(os.path.abspath(job.source_path), job.images, eval=job.eval,
+                           load_test_cameras=job.metrics_only)
+        return prefetch
 
     def __iter__(self):
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if sys.platform != "win32":
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        gc.disable()  # The import of torch leaves nothing to collect.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            ready = pool.submit(retain_cuda_context)
-            import torch
+            ready = pool.submit(open_device)
+            prewarmed = pool.submit(prewarm_kernels, ready, self.jobs[0], self.training)
+            atexit.register(wait, [prewarmed])  # Interrupts can end the wait below; Python must outlive both calls.
+            from utils.general_utils import safe_state
             ready.result()
-        from utils.general_utils import safe_state
+        gc.freeze()
+        gc.enable()
 
         for index, job in enumerate(self.jobs):
             if index:
                 from instantgs import device
 
-                torch.cuda.synchronize()
+                device.synchronize()
                 device.reset_rasterizer_state()
             self.index = index
-            self.prefetch, self.cam_extrinsics = self.prefetched.pop(index, None) or self.start_prefetch(job)
+            self.prefetch = self.prefetched.pop(index, None) or self.start_prefetch(job)
             safe_state(job.quiet)
             yield job
 
@@ -41,7 +51,20 @@ class SceneManager:
                 self.prefetched[self.index + 1] = self.start_prefetch(self.jobs[self.index + 1])
 
 
-def retain_cuda_context():
-    import instantgs_cuda_context
+def open_device():
+    import instantgs_context
 
-    instantgs_cuda_context.retain_cuda_context(0)
+    instantgs_context.open_device()
+
+
+def prewarm_kernels(ready, args, training):
+    """Vulkan's driver compiles its kernels here; CUDA's come compiled. An error comes again at their use."""
+    ready.result()
+    import instantgs_context
+
+    if instantgs_context.TENSOR_DEVICE == "cuda":
+        return
+    if training:
+        instantgs_context.prewarm_training(args.batch_sizes)
+    if not training or args.metrics_only:
+        instantgs_context.prewarm_render()

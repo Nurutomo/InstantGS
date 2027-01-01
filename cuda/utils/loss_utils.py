@@ -2,7 +2,6 @@ import math
 from functools import cache
 import torch
 import torch.nn.functional as F
-from instantgs import C1, C2
 
 
 @cache
@@ -15,6 +14,7 @@ def gaussian_window(size, sigma, channels, device, dtype):
 def ssim(img1, img2):
     # Mean SSIM of CHW or NCHW inputs with a per-channel Gaussian window and zero-padded borders.
     size = 11
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
     channels = img1.shape[-3]
     window = gaussian_window(size, 1.5, channels, img1.device, img1.dtype)
 
@@ -26,6 +26,6 @@ def ssim(img1, img2):
     sigma1_sq = local_mean(img1 * img1) - mu1_sq
     sigma2_sq = local_mean(img2 * img2) - mu2_sq
     sigma12 = local_mean(img1 * img2) - mu1_mu2
-    numerator = (2 * mu1_mu2 + C1) * (2 * sigma12 + C2)
-    denominator = (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
+    numerator = (2 * mu1_mu2 + c1) * (2 * sigma12 + c2)
+    denominator = (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2)
     return (numerator / denominator).mean()

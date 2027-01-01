@@ -1,7 +1,6 @@
 #pragma once
 #include <array>
 #include <vector>
-
 #include "model.h"
 
 /* One camera in the torch Camera's memory layout: world_view_transform as a row-major
@@ -11,27 +10,13 @@ struct IgsCamera {
     float campos[3];
     float tan_fovx;
     float tan_fovy;
-    float projection[16];   /* the projection alone (getProjectionMatrix, transposed), at the renderer's znear / zfar */
+    float projection[4];   /* x and y scale, then scale and offset of the depth (0 at 0.01, 1 at infinity) */
 };
 
 namespace igs {
 
 using Mat3 = std::array<double, 9>;   // row-major
 using Vec3 = std::array<double, 3>;
-
-// Projection planes; scene/cameras.py's Camera uses znear 0.01, zfar 100.
-struct Planes {
-    double znear = 0.01, zfar = 100.0;
-};
-
-// scene/cameras.py's Camera at the planes, matrices in its float32 memory layout.
-IgsCamera camera_from_pose(const Mat3& c2w_rotation, const Vec3& centre, double tan_fovx, double tan_fovy,
-                           Planes planes = {});
-
-// A cameras.json entry as Scene loads it: the 1600 px width cap, the entry's own field of view.
-IgsCamera camera_from_entry(const CameraEntry& e, int& width, int& height);
-double entry_tan_fovx(const CameraEntry& e);
-double entry_tan_fovy(const CameraEntry& e);
 
 struct Pose {
     Mat3 rotation{};   // camera-to-world (columns: right, down, forward)
@@ -42,18 +27,15 @@ struct Pose {
     int native_w = 0, native_h = 0;
 };
 
-// A cameras.json entry's pose exactly as camera_from_entry renders it (rotation as stored, its own field of view).
 Pose pose_of_entry(const CameraEntry& e);
 
-// Unreal-editor style: look while the right button is held, WASD move, Q / E down / up along world up, U / O roll.
 struct FreeCamera {
     Pose pose;
-    Vec3 up{};          // world up: the start camera's, or the training cameras' mean after level_up
+    Vec3 up{};
     double speed = 1.0; // scene units per second
     double roll = 0;    // radians from level: the pose's own, then U / O
 
-    void reset(const CameraEntry& e, double extent);
-    void level_up(const std::vector<CameraEntry>& cameras);
+    void reset(const std::vector<CameraEntry>& cameras, double extent);
     void set_pose(const Pose& p);
     void look(double dx_pixels, double dy_pixels);
     void roll_by(double radians);
@@ -70,12 +52,12 @@ struct FollowCamera {
     void build(const std::vector<CameraEntry>& cameras, double extent);
     void advance(double seconds);
     Pose pose() const;
-    double length() const { return cumulative_.empty() ? 0 : cumulative_.back(); }
+    double length() const { return cumulative_.back(); }
     // Paused exactly at camera i.
     void jump_to(size_t i);
-    // The camera the path is exactly at, or -1 between cameras; the last camera at or before the current point.
     void step(int direction);
     void snap_nearest(const Pose& pose);
+    // The camera the path is exactly at, or -1 between cameras; the last camera at or before the current point.
     long at_key() const;
     size_t key_before() const;
 
@@ -83,9 +65,10 @@ private:
     std::vector<Pose> keys_;
     std::vector<Pose> exact_keys_;     // the entries' own poses: the path at a camera is that camera exactly
     std::vector<double> cumulative_;   // arc length at each sample
-    std::vector<double> sample_u_;     // path parameter (segment index + t) at each sample
     static constexpr int kSamplesPerSegment = 32;
     long pinned_ = -1;   // jump_to's camera while the path stays at its point
+    double distance_of(size_t key) const { return cumulative_[key * kSamplesPerSegment]; }
+    bool at_pinned() const { return pinned_ >= 0 && distance_of(pinned_) == distance; }
     Pose at(double u) const;
 };
 

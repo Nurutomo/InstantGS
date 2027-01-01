@@ -1,0 +1,84 @@
+backward.slang backward_render.spv -DBACKWARD
+backward.slang backward_render_abs.spv -DBACKWARD -DABS
+backward.slang backward_render_abs_cas.spv -DBACKWARD -DABS -DNO_FLOAT_ATOMICS
+backward.slang backward_render_abs_cm.spv -DBACKWARD -DABS -DMATRIX
+backward.slang backward_render_abs_w32.spv -DBACKWARD -DABS -DWAVE=32
+backward.slang backward_render_cas.spv -DBACKWARD -DNO_FLOAT_ATOMICS
+backward.slang backward_render_cm.spv -DBACKWARD -DMATRIX
+backward.slang backward_render_freq.spv -DBACKWARD -DFREQ
+backward.slang backward_render_freq_cas.spv -DBACKWARD -DFREQ -DNO_FLOAT_ATOMICS
+backward.slang backward_render_freq_cm.spv -DBACKWARD -DFREQ -DMATRIX
+backward.slang backward_render_freq_w32.spv -DBACKWARD -DFREQ -DWAVE=32
+backward.slang backward_render_w32.spv -DBACKWARD -DWAVE=32
+backward.slang zero_visible_projected_grads.spv -DZERO_VISIBLE_PROJECTED_GRADS
+backward_step.slang preprocess_and_step_v*.spv -DVIEWS=* for 1 2 3 4 5 6 7 8
+backward_step.slang preprocess_and_step_v*_wg.spv -DVIEWS=* -DBLOCK_WORKGROUP for 1 2 3 4 5 6 7 8
+binning.slang clear_counts.spv -DCLEAR_COUNTS
+binning.slang count_tile_buckets.spv -DCOUNT_TILE_BUCKETS
+binning.slang place_spilled_pairs.spv -DPLACE_SPILLED_PAIRS
+binning.slang place_tiles.spv -DPLACE_TILES
+binning.slang sort_long_tiles.spv -DSORT -DLONG
+binning.slang sort_long_tiles_w32.spv -DSORT -DLONG -DWAVE=32
+binning.slang sort_tiles.spv -DSORT
+binning.slang sort_tiles_w32.spv -DSORT -DWAVE=32
+binning.slang tile_schedule_scatter.spv -DTILE_SCHEDULE_SCATTER
+densification_kernels.slang densify_and_clone.spv -DDENSIFY_AND_CLONE
+densification_kernels.slang densify_and_split.spv -DDENSIFY_AND_SPLIT
+densification_kernels.slang encode_hilbert_keys.spv -DENCODE_HILBERT_KEYS
+densification_kernels.slang long_axis_split.spv -DLONG_AXIS_SPLIT
+densification_kernels.slang prune_mask.spv -DPRUNE_MASK
+densification_kernels.slang select_long_axis_parents.spv -DSELECT_LONG_AXIS_PARENTS
+densification_kernels.slang split_parent_keep_count.spv -DSPLIT_PARENT_KEEP_COUNT
+densification_kernels.slang split_plan_totals.spv -DSPLIT_PLAN_TOTALS
+densification_kernels.slang structure_densify_select.spv -DSTRUCTURE_DENSIFY_SELECT
+densification_kernels.slang structure_densify_select_prune.spv -DSTRUCTURE_DENSIFY_SELECT -DOPTIMIZER_PRUNE
+densification_kernels.slang survivor_totals.spv -DSURVIVOR_TOTALS
+densification_kernels.slang survivors_list.spv -DSURVIVORS_LIST
+forward.slang block_bounds.spv -DBLOCK_BOUNDS -DBLOCK_WORKGROUP
+forward.slang preprocess_w*.spv -DPREPROCESS -DWAVE=* for 32 64
+forward.slang render.spv -DRENDER
+forward.slang render_fp16.spv -DRENDER -DFP16
+forward.slang render_split.spv -DRENDER_SPLIT
+forward.slang render_split_fp16.spv -DRENDER_SPLIT -DFP16
+forward.slang train_preprocess_w*.spv -DPREPROCESS -DTRAIN -DWAVE=* for 32 64
+forward.slang train_render.spv -DRENDER -DTRAIN
+forward.slang train_render_split.spv -DRENDER_SPLIT -DTRAIN
+forward.slang walk_large_splats.spv -DWALK_LARGE_SPLATS
+gt_downscale.slang gt_downscale.spv -fp-mode precise
+knn.slang initial_scales.spv
+knn.slang box_min_max.spv -DBOX_MIN_MAX
+knn.slang coord2_hilbert.spv -DCOORD2_HILBERT
+knn.slang point_bounds.spv -DPOINT_BOUNDS
+loss.slang fusedssim_*.spv -DLOSS_SUBGROUP=* for 32 64
+lpips_distance.slang lpips_distance.spv
+optimizer_kernels.slang commit_ema.spv
+optimizer_kernels.slang rescale_ema.spv -DRESCALE_EMA
+prune_select.slang prune_select_digit*.spv -DDIGIT=* for 1 2
+prune_select.slang prune_select_mark.spv -DMARK
+prune_select.slang prune_select_ties.spv
+radix_sort.slang histogram.spv -DHISTOGRAM
+radix_sort.slang radix_scan.spv -DRADIX_SCAN
+radix_sort.slang radix_scatter_w*.spv -DWAVE=* for 32 64
+squared_error.slang squared_error.spv
+ssim.slang ssim.spv
+statistics_kernels.slang update_freq_stats.spv
+statistics_kernels.slang update_freq_stats_probes.spv -DPROBE
+storage_kernels.slang compact_probe_tensors.spv -DCOMPACT_PROBE_TENSORS
+storage_kernels.slang decay_opacity.spv -DDECAY_OPACITY
+storage_kernels.slang gather_gaussian_adam_states.spv -DGATHER_GAUSSIAN_ADAM_STATES
+storage_kernels.slang gather_gaussian_adam_states_wg.spv -DGATHER_GAUSSIAN_ADAM_STATES -DBLOCK_WORKGROUP
+storage_kernels.slang gather_gaussians.spv -DGATHER_GAUSSIANS
+storage_kernels.slang gather_gaussians_wg.spv -DGATHER_GAUSSIANS -DBLOCK_WORKGROUP
+structure_tensor_kernels.slang multiscale_accumulate.spv -DMULTISCALE_ACCUMULATE
+structure_tensor_kernels.slang structure_blur_band_*.spv -DBAND -DRADIUS=* for 4 5
+structure_tensor_kernels.slang structure_blur_band_upsampled_*.spv -DBAND_UPSAMPLED -DRADIUS=* for 4 5
+structure_tensor_kernels.slang structure_blur_bytes_4.spv -DBYTES -DRADIUS=4
+structure_tensor_kernels.slang structure_blur_down_5.spv -DDOWN -DRADIUS=5
+structure_tensor_kernels.slang structure_blur_down_normalized_*.spv -DDOWN_NORMALIZED -DRADIUS=* for 2 3 4 5
+structure_tensor_kernels.slang structure_blur_plane_*.spv -DPLANE -DRADIUS=* for 4 7
+structure_tensor_kernels.slang structure_blur_products_4.spv -DPRODUCTS -DRADIUS=4
+vgg_normalize.slang vgg_normalize.spv
+vgg_pool.slang vgg_pool.spv
+winograd_inputs.slang winograd_inputs.spv
+winograd_outputs.slang winograd_outputs.spv
+winograd_products.slang winograd_products.spv

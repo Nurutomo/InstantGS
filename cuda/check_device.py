@@ -1,6 +1,5 @@
 """Check visible CUDA devices, optionally launching the installed InstantGS kernels."""
 import argparse
-import math
 import re
 import sys
 
@@ -40,15 +39,16 @@ def check_toolkit(nvcc_output, torch_cuda):
 def check_built(torch):
     import _instantgs
     import instantgs
-    from instantgs_cuda_context import retain_cuda_context
+    import instantgs_context
     from instantgs_image_loader import decode_image
     import numpy
     from PIL import Image
 
     # Import alone cannot detect a binary built for the wrong GPU architecture.
+    instantgs_context.open_device()
     points = torch.tensor([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=torch.float32)
     model = _instantgs.gaussian_model.point_cloud_parameters(
-        points, torch.full_like(points, 0.5), opacity=0.1, sh_c0=0.5 / math.sqrt(math.pi))
+        points=points, colors=torch.full_like(points, 0.5), opacity=0.1)
     torch.cuda.synchronize()
     if not model.scaling.is_cuda or not torch.isfinite(model.scaling).all().item():
         raise RuntimeError('CUDA point-cloud initialization returned invalid scales.')
